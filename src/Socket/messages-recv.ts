@@ -1151,7 +1151,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						continue
 					}
 
-					await nodeProcessor(node)
+					await nodeProcessor(node).catch(error => onUnexpectedError(error, `processing offline ${type}`))
 				}
 
 				isProcessing = false
@@ -1416,6 +1416,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	ws.on('CB:notification', async (node: BinaryNode) => {
 		processNode('notification', node, 'handling notification', handleNotification)
+	})
+
+	ws.on('CB:status', (node: BinaryNode) => {
+		sendMessageAck(node).catch(error => onUnexpectedError(error, 'acking status'))
 	})
 	ws.on('CB:ack,class:message', (node: BinaryNode) => {
 		handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'))

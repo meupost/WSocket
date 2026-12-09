@@ -381,16 +381,13 @@ const processMessage = async (
 					chatJid = jidNormalizedUser(authstate.creds.me?.lid || authstate.creds.me?.jid)
 				}
 
-				// prefer the messageSecret that comes with the edit itself,
-				// fallback to the ORIGINAL message's messageContextInfo.messageSecret
-				let messageSecret = content.messageContextInfo?.messageSecret
+				// only the stored original message's secret is trusted: a secret carried by the edit
+				// would let the sender encrypt an "edit" for any message id.
+				// The emitted key keeps the editor's identity; consumers must check it against the original author.
+				const originalMsg = await getMessage(targetKey)
+				const messageSecret = originalMsg?.messageContextInfo?.messageSecret
 				if (!messageSecret) {
-					const originalMsg = await getMessage(targetKey)
-					messageSecret = originalMsg?.messageContextInfo?.messageSecret
-					logger?.debug(
-						{ targetKey, hasFallbackSecret: !!messageSecret },
-						'secretEncryptedMessage: messageSecret missing on edit, tried original message fallback'
-					)
+					logger?.debug({ targetKey }, 'secretEncryptedMessage: original message secret not found, edit ignored')
 				}
 
 				if (messageSecret) {
@@ -401,7 +398,13 @@ const processMessage = async (
 					})
 
 					const protocolEdit = decrypted.protocolMessage
-					if (protocolEdit?.editedMessage) {
+					const editTargetId = protocolEdit?.key?.id
+					if (editTargetId && editTargetId !== targetKey.id) {
+						logger?.warn(
+							{ targetKey, editTargetId },
+							'secretEncryptedMessage: decrypted edit targets another message, ignored'
+						)
+					} else if (protocolEdit?.editedMessage) {
 						ev.emit('messages.update', [
 							{
 								key: { ...message.key, id: targetKey.id },

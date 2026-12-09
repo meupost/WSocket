@@ -166,6 +166,23 @@ export const addTransactionCapability = (
 
 	let transactionsInProgress = 0
 
+	const set = (data: SignalDataSet) => {
+		if (isInTransaction()) {
+			logger.trace({ types: Object.keys(data) }, 'caching in transaction')
+			for (const key in data) {
+				transactionCache[key] = transactionCache[key] || {}
+				Object.assign(transactionCache[key], data[key])
+
+				mutations[key] = mutations[key] || {}
+				Object.assign(mutations[key], data[key])
+			}
+		} else {
+			return Promise.resolve(state.set(data)).catch(err => {
+				throw asKeyStoreError('set', err)
+			})
+		}
+	}
+
 	return {
 		get: async (type, ids) => {
 			if (isInTransaction()) {
@@ -196,24 +213,17 @@ export const addTransactionCapability = (
 				})
 			}
 		},
-		set: data => {
-			if (isInTransaction()) {
-				logger.trace({ types: Object.keys(data) }, 'caching in transaction')
-				for (const key in data) {
-					transactionCache[key] = transactionCache[key] || {}
-					Object.assign(transactionCache[key], data[key])
-
-					mutations[key] = mutations[key] || {}
-					Object.assign(mutations[key], data[key])
-				}
-			} else {
-				return Promise.resolve(state.set(data)).catch(err => {
-					throw asKeyStoreError('set', err)
-				})
-			}
-		},
+		set,
+		// null is the SignalKeyStore deletion contract, so stores without remove() and open transactions still delete
 		remove: async (type, ids) => {
-			if (state.remove) state.remove(type, ids)
+			if (isInTransaction() || !state.remove) {
+				await set({ [type]: Object.fromEntries(ids.map(id => [id, null])) })
+				return
+			}
+
+			await Promise.resolve(state.remove(type, ids)).catch(err => {
+				throw asKeyStoreError('set', err)
+			})
 		},
 		isInTransaction,
 		async transaction(work) {

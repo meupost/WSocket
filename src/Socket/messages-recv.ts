@@ -1445,7 +1445,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		// device could not display the message
 		if (attrs.error) {
 			if (attrs.error === SERVER_ERROR_CODES.MissingTcToken) {
-				await fetchAccountReachoutTimelock()
+				// the restriction lookup is informative; a failure must not hide the rejected message
+				await fetchAccountReachoutTimelock().catch(err =>
+					logger.warn({ err, msgId: attrs.id }, 'failed to fetch reachout timelock after error 463')
+				)
 				ev.emit('messages.update', [
 					{
 						key,

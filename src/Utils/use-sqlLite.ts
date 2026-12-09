@@ -1,5 +1,4 @@
-import { open, Database } from 'sqlite'
-import sqlite3 from 'sqlite3'
+import type { Database } from 'sqlite'
 import { mkdir, stat, rm } from 'fs/promises'
 import { join } from 'path'
 import { Mutex } from 'async-mutex'
@@ -38,6 +37,20 @@ const withKeyLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => 
 	}
 }
 
+const openSQLiteDatabase = async (filename: string): Promise<Database> => {
+	let modules: [typeof import('sqlite'), typeof import('sqlite3')]
+	try {
+		modules = await Promise.all([import('sqlite'), import('sqlite3')])
+	} catch (error) {
+		throw new Error(
+			`SQLite auth state requires the optional packages "sqlite" and "sqlite3": ${(error as Error).message}`
+		)
+	}
+
+	const [{ open }, sqlite3] = modules
+	return open({ filename, driver: sqlite3.Database })
+}
+
 export const importSQLiteAuthState = async (
 	folder: string,
 	sessionData: { creds: AuthenticationCreds; keys: SignalDataSet }
@@ -47,7 +60,7 @@ export const importSQLiteAuthState = async (
 	const folderInfo = await stat(folder).catch(() => undefined)
 	if (!folderInfo) await mkdir(folder, { recursive: true })
 
-	const db = await open({ filename: dbPath, driver: sqlite3.Database })
+	const db = await openSQLiteDatabase(dbPath)
 
 	await db.exec(`
 	  CREATE TABLE IF NOT EXISTS auth_data (
@@ -99,10 +112,7 @@ export const useSQLiteAuthState = async (
 
 	const folderInfo = await stat(folder).catch(() => undefined)
 	if (!folderInfo) await mkdir(folder, { recursive: true })
-	const db: Database = await open({
-		filename: dbPath,
-		driver: sqlite3.Database
-	})
+	const db = await openSQLiteDatabase(dbPath)
 
 	await db.exec(`
     PRAGMA journal_mode = WAL;

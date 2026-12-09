@@ -564,9 +564,16 @@ export const encryptedStream = async (
 
 		encFileWriteStream.write(mac)
 
+		// callers read these files right away (upload), so they must be fully written first
+		const filesWritten = [once(encFileWriteStream, 'finish')]
+		if (originalFileStream) {
+			filesWritten.push(once(originalFileStream, 'finish'))
+		}
+
 		encFileWriteStream.end()
 		originalFileStream?.end?.()
 		stream.destroy()
+		await Promise.all(filesWritten)
 
 		logger?.debug('encrypted data successfully')
 
@@ -623,7 +630,7 @@ export const downloadContentFromMessage = async (
 	opts: MediaDownloadOptions = {}
 ) => {
 	const isValidMediaUrl = url?.startsWith('https://mmg.whatsapp.net/')
-	const downloadUrl = isValidMediaUrl ? url : getUrlFromDirectPath(directPath!)
+	const downloadUrl = isValidMediaUrl ? url : directPath ? getUrlFromDirectPath(directPath) : undefined
 	if (!downloadUrl) {
 		throw new Boom('No valid media URL or directPath present in message', { statusCode: 400 })
 	}

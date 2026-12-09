@@ -2,7 +2,13 @@ import { readFileSync, unlinkSync } from 'fs'
 import { createServer, Server } from 'http'
 import { AddressInfo } from 'net'
 import { MediaType } from '../Types'
-import { downloadContentFromMessage, downloadEncryptedContent, encryptedStream, getMediaKeys } from '../Utils'
+import {
+	downloadContentFromMessage,
+	downloadEncryptedContent,
+	encryptedStream,
+	getMediaKeys,
+	getUrlFromDirectPath
+} from '../Utils'
 
 jest.setTimeout(20_000)
 
@@ -107,5 +113,14 @@ describe('Media Download Tests', () => {
 		await expect(
 			downloadContentFromMessage({ mediaKey, url: 'https://example.com/file.enc' }, 'image')
 		).rejects.toThrow('No valid media URL or directPath present in message')
+	})
+
+	it('should only build media urls on the WhatsApp host', () => {
+		expect(getUrlFromDirectPath('/v/t62.7118-24/file.enc?ccb=11-4')).toBe(
+			'https://mmg.whatsapp.net/v/t62.7118-24/file.enc?ccb=11-4'
+		)
+		for (const directPath of ['@attacker.example/file.enc', '.attacker.example/file.enc', ':443@attacker.example/x']) {
+			expect(() => getUrlFromDirectPath(directPath)).toThrow('Invalid media directPath')
+		}
 	})
 })

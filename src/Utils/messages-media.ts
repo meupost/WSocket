@@ -622,7 +622,16 @@ export type MediaDownloadOptions = {
 	options?: AxiosRequestConfig<{}>
 }
 
-export const getUrlFromDirectPath = (directPath: string) => `https://${DEF_HOST}${directPath}`
+// directPath comes from the received message: without a leading "/", a value like "@host/x" would turn the
+// WhatsApp host into URL credentials and send the download to another server
+export const getUrlFromDirectPath = (directPath: string) => {
+	const url = `https://${DEF_HOST}${directPath}`
+	if (!directPath.startsWith('/') || new URL(url).hostname !== DEF_HOST) {
+		throw new Boom('Invalid media directPath', { statusCode: 400, data: { directPath } })
+	}
+
+	return url
+}
 
 export const downloadContentFromMessage = async (
 	{ mediaKey, directPath, url }: DownloadableMessage,

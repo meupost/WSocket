@@ -1,5 +1,6 @@
+import { timingSafeEqual } from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
-import { config } from '../config';
+import { config, INSTANCE_KEY_PATTERN } from '../config';
 import { eventBus } from '../events/emitter';
 import { getOrCreateInstance, listInstances, updateInstance } from '../store/instance-store';
 import { migrateWaWebSession } from '../services/wa-import/migrate';
@@ -7,8 +8,11 @@ import { removeSession, sessions, startSock } from '../services/whatsapp';
 import type { ApiResponse, ConnectBody, MigrateWaWebBody } from '../types';
 
 function assertKey(key: string | undefined, res: Response): key is string {
-  if (!key) {
-    res.status(400).json({ error: true, message: 'Informe { "key": "..." } no corpo' } satisfies ApiResponse);
+  if (!key || !INSTANCE_KEY_PATTERN.test(key)) {
+    res.status(400).json({
+      error: true,
+      message: 'Informe { "key": "..." } no corpo, com até 64 letras, números, "_" ou "-"',
+    } satisfies ApiResponse);
     return false;
   }
   return true;
@@ -99,12 +103,13 @@ instancesRouter.get('/events', (req, res) => {
 
 export function authMiddleware(req: Request, res: Response, next: NextFunction): void {
   if (!config.apiToken) {
-    next();
+    res.status(503).json({ error: true, message: 'Defina API_TOKEN no .env para usar a API' } satisfies ApiResponse);
     return;
   }
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  if (token !== config.apiToken) {
+  const token = Buffer.from(header.startsWith('Bearer ') ? header.slice(7) : '');
+  const expected = Buffer.from(config.apiToken);
+  if (token.length !== expected.length || !timingSafeEqual(token, expected)) {
     res.status(401).json({ error: true, message: 'Token inválido' } satisfies ApiResponse);
     return;
   }

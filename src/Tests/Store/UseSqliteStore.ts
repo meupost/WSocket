@@ -616,7 +616,7 @@ updatedAt INTEGER
 
 			async deleteGroup(id: string) {
 				await deleteGroupStmt.run(id)
-				await db.exec(`DELETE FROM group_participants WHERE group_id = '${id}'`)
+				await db.run('DELETE FROM group_participants WHERE group_id = ?', [id])
 			},
 
 			async listGroupParticipants(groupId: string) {

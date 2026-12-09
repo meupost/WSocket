@@ -150,7 +150,7 @@ npm run dev
 | `PORT` | `3000` | Porta HTTP |
 | `INSTANCE_KEY` | `demo` | Chave usada no bootstrap e nas requisições |
 | `AUTH_DIR` | `./db` | Pasta raiz do SQLite (`db/{key}/db.sqlite`) |
-| `API_TOKEN` | _(vazio)_ | Se definido, exige `Authorization: Bearer <token>` |
+| `API_TOKEN` | _(obrigatório)_ | Exigido em todas as requisições como `Authorization: Bearer <token>`; sem ele a API responde 503 |
 | `WA_VERSION` | `2,3000,1035370989` | Versão WA Web fixa |
 
 Ao subir, se já existir `db/{INSTANCE_KEY}/db.sqlite`, o servidor **reconecta automaticamente**.

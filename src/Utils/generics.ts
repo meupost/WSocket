@@ -10,6 +10,7 @@ import {
 	BrowsersMap,
 	ConnectionState,
 	DisconnectReason,
+	WABrowserDescription,
 	WACallUpdateType,
 	WAVersion
 } from '../Types'
@@ -30,14 +31,34 @@ export const Browsers: BrowsersMap = {
 	macOS: browser => ['Mac OS', browser, '14.4.1'],
 	baileys: browser => ['Baileys', browser, '6.5.0'],
 	windows: browser => ['Windows', browser, '10.0.22631'],
+	iOS: (osVersion = '18.0') => ['iOS', 'iOS', osVersion],
+	android: (apiLevel = '14') => ['Android', 'Android', apiLevel],
 	/** The appropriate browser based on your OS & release */
 	appropriate: browser => [PLATFORM_MAP[platform()] || 'Ubuntu', browser, release()]
 }
 
-export const getPlatformId = (browser: string) => {
-	const platformType = proto.DeviceProps.PlatformType[browser.toUpperCase()]
-	return platformType ? platformType.toString() : '1' //chrome
+export const isAndroidBrowser = (browser: WABrowserDescription) =>
+	browser[1].toLowerCase().includes('android')
+
+export const isIOSBrowser = (browser: WABrowserDescription) => browser[1].toUpperCase() === 'IOS'
+
+export const getDevicePlatformType = (browser: string): proto.DeviceProps.PlatformType => {
+	const key = browser.toUpperCase()
+	if (key === 'ANDROID') {
+		return proto.DeviceProps.PlatformType.ANDROID_PHONE
+	}
+	if (key === 'IOS') {
+		return proto.DeviceProps.PlatformType.IOS_PHONE
+	}
+	const platformType = proto.DeviceProps.PlatformType[key as keyof typeof proto.DeviceProps.PlatformType]
+	return platformType || proto.DeviceProps.PlatformType.CHROME
 }
+
+export const getPlatformId = (browser: string) => getDevicePlatformType(browser).toString()
+
+// Phone profiles use the web companion ID when requesting a pairing code.
+export const getPairingPlatformId = (browser: WABrowserDescription) =>
+	isAndroidBrowser(browser) || isIOSBrowser(browser) ? '1' : getPlatformId(browser[1])
 
 export const BufferJSON = {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -65,7 +86,7 @@ export const getKeyAuthor = (key: proto.IMessageKey | undefined | null, meId = '
 
 export const writeRandomPadMax16 = (msg: Uint8Array) => {
 	const pad = randomBytes(1)
-	const padLength = (pad[0]! & 0x0f) + 1
+	const padLength = (pad[0] & 0x0f) + 1
 
 	return Buffer.concat([msg, Buffer.alloc(padLength, padLength)])
 }
@@ -76,7 +97,7 @@ export const unpadRandomMax16 = (e: Uint8Array | Buffer) => {
 		throw new Error('unpadPkcs7 given empty bytes')
 	}
 
-	var r = t[t.length - 1]
+	const r = t[t.length - 1]
 	if (r > t.length) {
 		throw new Error(`unpad given ${t.length} bytes, but pad is ${r}`)
 	}

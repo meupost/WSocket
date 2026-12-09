@@ -10,7 +10,7 @@ import {
 	MIN_PREKEY_COUNT,
 	NOISE_WA_HEADER
 } from '../Defaults'
-import { DisconnectReason, SocketConfig } from '../Types'
+import { DisconnectReason, SocketConfig, XWAPaths } from '../Types'
 import {
 	addTransactionCapability,
 	aesEncryptCTR,
@@ -25,11 +25,12 @@ import {
 	getCodeFromWSError,
 	getErrorCodeFromStreamError,
 	getNextPreKeysNode,
-	getPlatformId,
+	getPairingPlatformId,
 	makeEventBuffer,
 	makeNoiseHandler,
 	promiseTimeout
 } from '../Utils'
+import { makePreKeyUploader } from '../Utils/pre-key-uploader'
 import {
 	assertNodeErrorFree,
 	BinaryNode,
@@ -41,6 +42,14 @@ import {
 	S_WHATSAPP_NET
 } from '../WABinary'
 import { WebSocketClient } from './Client'
+import { executeWMexQuery } from './mex'
+
+import {
+	type NewChatMessageCapInfo,
+	QueryIds,
+	ReachoutTimelockEnforcementType,
+	type ReachoutTimelockState
+} from '../Types'
 
 /**
  * Connects to WA servers and performs:
@@ -61,7 +70,8 @@ export const makeSocket = (config: SocketConfig) => {
 		defaultQueryTimeoutMs,
 		transactionOpts,
 		qrTimeout,
-		makeSignalRepository
+		makeSignalRepository,
+		cacheControl
 	} = config
 
 	if (printQRInTerminal) {
@@ -103,7 +113,7 @@ export const makeSocket = (config: SocketConfig) => {
 	let lastDateRecv: Date
 	let epoch = 1
 	let keepAliveReq: NodeJS.Timeout
-	let qrTimer: NodeJS.Timeout
+	let qrTimer: NodeJS.Timeout | undefined
 	let closed = false
 
 	const uqTagId = generateMdTagPrefix()
@@ -201,7 +211,7 @@ export const makeSocket = (config: SocketConfig) => {
 	}
 
 	/** send a query, and wait for its response. auto-generates message ID if not provided */
-	const query = async (node: BinaryNode, timeoutMs?: number) => {
+	const query = async (node: BinaryNode, timeoutMs?: number, ignoreErrors?: boolean) => {
 		if (!node.attrs.id) {
 			node.attrs.id = generateMessageTag()
 		}
@@ -211,7 +221,7 @@ export const makeSocket = (config: SocketConfig) => {
 		const [result] = await Promise.all([waitForMessage(msgId, timeoutMs), sendNode(node)])
 
 		if ('tag' in result) {
-			assertNodeErrorFree(result)
+			assertNodeErrorFree(result, ignoreErrors)
 		}
 
 		return result
@@ -272,17 +282,21 @@ export const makeSocket = (config: SocketConfig) => {
 		return +countChild!.attrs.value
 	}
 
+	// TCTOKEN-PERSIST-1 (WorkZap): grava antes de enviar; falha do store não impede a conexão de abrir (tenta mais tarde)
+	const preKeyUploader = makePreKeyUploader({
+		logger,
+		isOpen: () => ws.isOpen,
+		generateAndPersist: count => keys.transaction(() => getNextPreKeysNode({ creds, keys }, count)),
+		onCredsUpdate: update => ev.emit('creds.update', update),
+		upload: node => query(node)
+	})
+
 	/** generates and uploads a set of pre-keys to the server */
 	const uploadPreKeys = async (count = INITIAL_PREKEY_COUNT) => {
-		await keys.transaction(async () => {
-			logger.info({ count }, 'uploading pre-keys')
-			const { update, node } = await getNextPreKeysNode({ creds, keys }, count)
-
-			await query(node)
-			ev.emit('creds.update', update)
-
+		logger.info({ count }, 'uploading pre-keys')
+		if (await preKeyUploader.uploadSafely(count)) {
 			logger.info({ count }, 'uploaded pre-keys')
-		})
+		}
 	}
 
 	const uploadPreKeysToServerIfRequired = async () => {
@@ -343,6 +357,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
+		preKeyUploader.cancel()
 
 		ws.removeAllListeners('close')
 		ws.removeAllListeners('open')
@@ -486,7 +501,7 @@ export const makeSocket = (config: SocketConfig) => {
 					attrs: {
 						jid: authState.creds.me.id,
 						stage: 'companion_hello',
-						// eslint-disable-next-line camelcase
+
 						should_show_push_notification: 'true'
 					},
 					content: [
@@ -503,7 +518,7 @@ export const makeSocket = (config: SocketConfig) => {
 						{
 							tag: 'companion_platform_id',
 							attrs: {},
-							content: getPlatformId(browser[1])
+							content: getPairingPlatformId(browser)
 						},
 						{
 							tag: 'companion_platform_display',
@@ -578,6 +593,30 @@ export const makeSocket = (config: SocketConfig) => {
 
 		const pairDeviceNode = getBinaryNodeChild(stanza, 'pair-device')
 		const refNodes = getBinaryNodeChildren(pairDeviceNode, 'ref')
+		const passkeyOpts = getBinaryNodeChild(pairDeviceNode, 'passkey_request_options')
+		const passkeyNode = passkeyOpts || getBinaryNodeChild(pairDeviceNode, 'passkey')
+
+		if (passkeyNode && !refNodes.length) {
+			if (qrTimer) {
+				clearTimeout(qrTimer)
+				qrTimer = undefined
+			}
+			let publicKey: Uint8Array | Record<string, unknown> | undefined
+			const content = passkeyNode.content
+			if (content instanceof Buffer || content instanceof Uint8Array) {
+				publicKey = content
+			} else if (typeof content === 'string') {
+				try {
+					publicKey = JSON.parse(content) as Record<string, unknown>
+				} catch {
+					publicKey = Buffer.from(content, 'utf-8')
+				}
+			}
+			ev.emit('pair.passkey.request', { publicKey, raw: passkeyNode })
+			logger.info('pair-device passkey request — use WhatsApp Web + extensão')
+			return
+		}
+
 		const noiseKeyB64 = Buffer.from(creds.noiseKey.public).toString('base64')
 		const identityKeyB64 = Buffer.from(creds.signedIdentityKey.public).toString('base64')
 		const advB64 = creds.advSecretKey
@@ -717,8 +756,41 @@ export const makeSocket = (config: SocketConfig) => {
 		Object.assign(creds, update)
 	})
 
+	const fetchAccountReachoutTimelock = async () => {
+		const queryResult = await executeWMexQuery<{
+			is_active?: boolean
+			time_enforcement_ends?: string
+			enforcement_type: ReachoutTimelockEnforcementType
+		}>({}, QueryIds.REACHOUT_TIMELOCK, XWAPaths.xwa2_fetch_account_reachout_timelock, query, generateMessageTag)
+		const result: ReachoutTimelockState = {
+			isActive: !!queryResult?.is_active,
+			timeEnforcementEnds:
+				queryResult?.time_enforcement_ends && queryResult?.time_enforcement_ends !== '0'
+					? new Date(parseInt(queryResult.time_enforcement_ends, 10) * 1000)
+					: undefined,
+			enforcementType: queryResult?.enforcement_type ?? ReachoutTimelockEnforcementType.DEFAULT
+		}
+		ev.emit('connection.update', { reachoutTimeLock: result })
+		ev.emit('creds.update', { reachoutTimeLock: result })
+		return result
+	}
+
+	/**
+	 * Fetches your account's new chat limits.
+	 * @returns Returns the quota and the usage.
+	 */
+	const fetchNewChatMessageCap = async () => {
+		return executeWMexQuery<NewChatMessageCapInfo>(
+			{ input: { type: 'INDIVIDUAL_NEW_CHAT_MSG' } },
+			QueryIds.MESSAGE_CAPPING_INFO,
+			XWAPaths.xwa2_message_capping_info,
+			query,
+			generateMessageTag
+		)
+	}
+
 	return {
-		type: 'md' as 'md',
+		type: 'md' as const,
 		ws,
 		ev,
 		authState: { creds, keys },
@@ -738,6 +810,9 @@ export const makeSocket = (config: SocketConfig) => {
 		uploadPreKeys,
 		uploadPreKeysToServerIfRequired,
 		requestPairingCode,
+		fetchAccountReachoutTimelock,
+		fetchNewChatMessageCap,
+
 		/** Waits for the connection to WA to reach a state */
 		waitForConnectionUpdate: bindWaitForConnectionUpdate(ev),
 		sendWAMBuffer

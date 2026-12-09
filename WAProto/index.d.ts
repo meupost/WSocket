@@ -10877,6 +10877,9 @@ export namespace proto {
 
         /** ContextInfo statusSourceType */
         statusSourceType?: (proto.ContextInfo.StatusSourceType|null);
+
+        /** ContextInfo isGroupStatus */
+        isGroupStatus?: (boolean|null);
     }
 
     /** Represents a ContextInfo. */
@@ -11028,6 +11031,9 @@ export namespace proto {
 
         /** ContextInfo statusSourceType. */
         public statusSourceType?: (proto.ContextInfo.StatusSourceType|null);
+
+        /** ContextInfo isGroupStatus. */
+        public isGroupStatus?: (boolean|null);
 
         /**
          * Creates a new ContextInfo instance using the specified properties.
@@ -18592,6 +18598,9 @@ export namespace proto {
 
         /** Message messageHistoryNotice */
         messageHistoryNotice?: (proto.Message.IMessageHistoryNotice|null);
+
+        /** Message groupStatusMessageV2 */
+        groupStatusMessageV2?: (proto.Message.IFutureProofMessage|null);
     }
 
     /** Represents a Message. */
@@ -18860,6 +18869,9 @@ export namespace proto {
 
         /** Message messageHistoryNotice. */
         public messageHistoryNotice?: (proto.Message.IMessageHistoryNotice|null);
+
+        /** Message groupStatusMessageV2. */
+        public groupStatusMessageV2?: (proto.Message.IFutureProofMessage|null);
 
         /**
          * Creates a new Message instance using the specified properties.
@@ -52838,8 +52850,13 @@ export namespace proto {
         /** WebMessageInfo botTargetId */
         botTargetId?: (string|null);
 
-         /** view once message */
         viewOnce?: (boolean|null);
+
+        participantInfo?: {
+            jid: string;
+            phone_number?: string;
+            username?: string
+        }[];
     }
 
     /** Represents a WebMessageInfo. */
@@ -52865,6 +52882,13 @@ export namespace proto {
 
         /** WebMessageInfo participant. */
         public participant?: (string|null);
+
+         /** Change Groups. */
+        public participantInfo?: {
+            jid: string;
+            phone_number?: string;
+            username?: string
+        }[]
 
         /** WebMessageInfo messageC2STimestamp. */
         public messageC2STimestamp?: (number|Long|null);

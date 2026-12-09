@@ -1,5 +1,5 @@
 import { Boom } from '@hapi/boom'
-import { BinaryNode } from '../WABinary'
+import type { BinaryNode } from '../WABinary'
 import { getBinaryNodeChild, S_WHATSAPP_NET } from '../WABinary'
 
 const wMexQuery = (
@@ -36,7 +36,25 @@ export const executeWMexQuery = async <T>(
 	const result = await wMexQuery(variables, queryId, query, generateMessageTag)
 	const child = getBinaryNodeChild(result, 'result')
 	if (child?.content) {
-		const data = JSON.parse(child.content.toString())
+		const raw = Buffer.isBuffer(child.content)
+			? child.content.toString('utf8')
+			: Buffer.from(child.content as Uint8Array).toString('utf8')
+		const trimmed = raw.trim()
+		if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+			throw new Boom('Failed to parse mex result: non-JSON content', {
+				statusCode: 400,
+				data: { queryId, dataPath, contentPreview: trimmed.slice(0, 32) }
+			})
+		}
+		let data: any
+		try {
+			data = JSON.parse(trimmed)
+		} catch (err) {
+			throw new Boom(`Failed to parse mex result: ${(err as Error)?.message || err}`, {
+				statusCode: 400,
+				data: { queryId, dataPath }
+			})
+		}
 
 		if (data.errors && data.errors.length > 0) {
 			const errorMessages = data.errors.map((err: Error) => err.message || 'Unknown error').join(', ')

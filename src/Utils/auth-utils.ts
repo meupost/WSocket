@@ -15,6 +15,49 @@ import { delay, generateRegistrationId } from './generics'
 import { ILogger } from './logger'
 
 /**
+ * Falha do store de chaves (ler, gravar ou confirmar uma transação). Separa "o armazenamento falhou" de "a chave não
+ * existe" e de erros de protocolo, para quem chama decidir sem adivinhar (ex.: não confirmar o recebimento de uma
+ * mensagem cuja sessão não foi gravada). Não carrega valores de chave, só a operação e a causa.
+ */
+export class KeyStoreError extends Error {
+	readonly isKeyStoreError = true
+	readonly op: 'get' | 'set' | 'commit'
+	/** erro original do store (não leva valores de chave) */
+	readonly original?: unknown
+
+	constructor(op: 'get' | 'set' | 'commit', original?: unknown, message?: string) {
+		super(message || `key store ${op} failed: ${(original as Error)?.message || original}`)
+		this.name = 'KeyStoreError'
+		this.op = op
+		this.original = original
+	}
+}
+
+/**
+ * Commit de transação que esgotou as tentativas. O trabalho da transação JÁ rodou (`afterWork`) e o resultado dele vem
+ * junto: quando o trabalho já mandou algo para o servidor (ex.: o relayMessage envia a mensagem dentro da transação),
+ * quem chama não deve tratar isso como falha do envio — só a persistência falhou.
+ */
+export class KeyStoreCommitError extends KeyStoreError {
+	readonly afterWork = true
+	readonly result: unknown
+	readonly mutations: number
+	readonly tries: number
+
+	constructor(original: unknown, result: unknown, mutations: number, tries: number) {
+		super('commit', original, `failed to commit ${mutations} mutations after ${tries} tries`)
+		this.name = 'KeyStoreCommitError'
+		this.result = result
+		this.mutations = mutations
+		this.tries = tries
+	}
+}
+
+export const isKeyStoreError = (err: unknown): err is KeyStoreError => !!(err as KeyStoreError)?.isKeyStoreError
+
+const asKeyStoreError = (op: 'get' | 'set', err: unknown) => (isKeyStoreError(err) ? err : new KeyStoreError(op, err))
+
+/**
  * Adds caching capability to a SignalKeyStore
  * @param store the store to add caching to
  * @param logger to log trace events
@@ -27,11 +70,11 @@ export function makeCacheableSignalKeyStore(
 ): SignalKeyStore {
 	const cache =
 		_cache ||
-		new NodeCache({
+		(new NodeCache({
 			stdTTL: DEFAULT_CACHE_TTLS.SIGNAL_STORE, // 5 minutes
 			useClones: false,
 			deleteOnExpire: true
-		})
+		}) as CacheStore)
 
 	function getUniqueId(type: string, id: string) {
 		return `${type}.${id}`
@@ -43,7 +86,7 @@ export function makeCacheableSignalKeyStore(
 			const idsToFetch: string[] = []
 			for (const id of ids) {
 				const item = cache.get<SignalDataTypeMap[typeof type]>(getUniqueId(type, id))
-				if (typeof item !== 'undefined') {
+				if (item != null) {
 					data[id] = item
 				} else {
 					idsToFetch.push(id)
@@ -52,7 +95,14 @@ export function makeCacheableSignalKeyStore(
 
 			if (idsToFetch.length) {
 				logger?.trace({ items: idsToFetch.length }, 'loading from store')
-				const fetched = await store.get(type, idsToFetch)
+				let fetched: { [_: string]: SignalDataTypeMap[typeof type] }
+				try {
+					fetched = await store.get(type, idsToFetch)
+				} catch (err) {
+					// falha de leitura não é "chave ausente"
+					throw asKeyStoreError('get', err)
+				}
+
 				for (const id of idsToFetch) {
 					const item = fetched[id]
 					if (item) {
@@ -75,7 +125,19 @@ export function makeCacheableSignalKeyStore(
 
 			logger?.trace({ keys }, 'updated cache')
 
-			await store.set(data)
+			try {
+				await store.set(data)
+			} catch (err) {
+				// o cache não pode ficar com o que não foi gravado: invalida e a próxima leitura vai ao store
+				for (const type in data) {
+					for (const id in data[type as keyof SignalDataTypeMap]) {
+						cache.del(getUniqueId(type, id))
+					}
+				}
+
+				logger?.warn({ keys }, 'key store write failed; cache invalidated for those keys')
+				throw asKeyStoreError('set', err)
+			}
 		},
 		async clear() {
 			cache.flushAll()
@@ -112,7 +174,9 @@ export const addTransactionCapability = (
 				// only fetch if there are any items to fetch
 				if (idsRequiringFetch.length) {
 					dbQueriesInTransaction += 1
-					const result = await state.get(type, idsRequiringFetch)
+					const result = await Promise.resolve(state.get(type, idsRequiringFetch)).catch(err => {
+						throw asKeyStoreError('get', err)
+					})
 
 					transactionCache[type] ||= {}
 					Object.assign(transactionCache[type]!, result)
@@ -127,7 +191,9 @@ export const addTransactionCapability = (
 					return dict
 				}, {})
 			} else {
-				return state.get(type, ids)
+				return Promise.resolve(state.get(type, ids)).catch(err => {
+					throw asKeyStoreError('get', err)
+				})
 			}
 		},
 		set: data => {
@@ -141,8 +207,13 @@ export const addTransactionCapability = (
 					Object.assign(mutations[key], data[key])
 				}
 			} else {
-				return state.set(data)
+				return Promise.resolve(state.set(data)).catch(err => {
+					throw asKeyStoreError('set', err)
+				})
 			}
+		},
+		remove: async (type, ids) => {
+			if (state.remove) state.remove(type, ids)
 		},
 		isInTransaction,
 		async transaction(work) {
@@ -161,17 +232,34 @@ export const addTransactionCapability = (
 						// retry mechanism to ensure we've some recovery
 						// in case a transaction fails in the first attempt
 						let tries = maxCommitRetries
+						let lastError: unknown
+						let committed = false
 						while (tries) {
 							tries -= 1
-							//eslint-disable-next-line max-depth
+
 							try {
 								await state.set(mutations)
 								logger.trace({ dbQueriesInTransaction }, 'committed transaction')
+								committed = true
 								break
 							} catch (error) {
+								lastError = error
 								logger.warn(`failed to commit ${Object.keys(mutations).length} mutations, tries left=${tries}`)
-								await delay(delayBetweenTriesMs)
+								if (tries) {
+									await delay(delayBetweenTriesMs)
+								}
 							}
+						}
+
+						// tentativas esgotadas: a falha final é reportada (antes resolvia como sucesso). O trabalho já
+						// rodou: o resultado vai junto, para quem já enviou algo não tratar como falha do envio.
+						if (!committed) {
+							throw new KeyStoreCommitError(
+								lastError,
+								result,
+								Object.keys(mutations).length,
+								maxCommitRetries
+							)
 						}
 					} else {
 						logger.trace('no mutations in transaction')
@@ -214,6 +302,7 @@ export const initAuthCreds = (): AuthenticationCreds => {
 		registered: false,
 		pairingCode: undefined,
 		lastPropHash: undefined,
-		routingInfo: undefined
+		routingInfo: undefined,
+		nctSalt: undefined
 	}
 }

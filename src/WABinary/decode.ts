@@ -156,6 +156,28 @@ export const decodeDecompressedBinaryNode = (
 
 		return jidEncode(user, domainType === 0 || domainType === 128 ? 's.whatsapp.net' : 'lid', device)
 	}
+	const readFbJid = () => {
+		const user = readString(readByte())
+		const device = readInt(2)
+		const server = readString(readByte())
+		return `${user}:${device}@${server}`
+	}
+
+	const readInteropJid = () => {
+		const user = readString(readByte())
+		const device = readInt(2)
+		const integrator = readInt(2)
+
+		let server = 'interop'
+		const beforeServer = indexRef.index
+		try {
+			server = readString(readByte())
+		} catch (err) {
+			indexRef.index = beforeServer
+		}
+
+		return `${integrator}-${user}:${device}@${server}`
+	}
 
 	const readString = (tag: number): string => {
 		if (tag >= 1 && tag < SINGLE_BYTE_TOKENS.length) {
@@ -178,6 +200,10 @@ export const decodeDecompressedBinaryNode = (
 				return readStringFromChars(readInt(4))
 			case TAGS.JID_PAIR:
 				return readJidPair()
+			case TAGS.FB_JID:
+				return readFbJid()
+			case TAGS.INTEROP_JID:
+				return readInteropJid()
 			case TAGS.AD_JID:
 				return readAdJid()
 			case TAGS.HEX_8:

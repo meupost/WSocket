@@ -1,8 +1,7 @@
-import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
 import { proto } from '../../WAProto'
 import { DEFAULT_CACHE_TTLS, WA_DEFAULT_EPHEMERAL } from '../Defaults'
-import ListType = proto.Message.ListMessage.ListType;
+import ListType = proto.Message.ListMessage.ListType
 import {
 	AnyMessageContent,
 	MediaConnInfo,
@@ -10,6 +9,7 @@ import {
 	MessageRelayOptions,
 	MiscMessageGenerationOptions,
 	SocketConfig,
+	WAMessage,
 	WAMessageKey
 } from '../Types'
 import {
@@ -31,14 +31,21 @@ import {
 	unixTimestampSeconds,
 	convertlidDevice,
 	getContentType,
-	encodeNewsletterMessage
+	patchMessageForMdIfRequired,
+	encodeNewsletterMessage,
+	isKeyStoreError
 } from '../Utils'
+import { getTcToken, issueTcTokenIfNeeded, isTcTokenUser, computeCsToken } from '../Utils/tc-token-utils'
+import { getMessageReportingToken, shouldIncludeReportingToken } from '../Utils/reporting-utils'
+import { makeMessageStanzaObserver } from '../Utils/message-stanza-observer'
+//by  Whiskey Sockets, v and modifications by Renato F
 import { getUrlInfo } from '../Utils/link-preview'
-import { isTcTokenExpired, shouldSendNewTcToken, storeTcTokensFromIqResult } from '../Utils/tc-token-utils' //by  Whiskey Sockets and modifications by Renato F
 import {
 	areJidsSameUser,
 	BinaryNode,
 	BinaryNodeAttributes,
+	buildFullDevice,
+	getBinaryFilteredButtons,
 	getBinaryNodeChild,
 	getBinaryNodeChildren,
 	isJidGroup,
@@ -52,7 +59,8 @@ import {
 } from '../WABinary'
 import { USyncQuery, USyncUser } from '../WAUSync'
 import { makeNewsletterSocket } from './newsletter'
-import caches from '../Utils/cache-utils';
+import caches, { makeDevicesCache } from '../Utils/cache-utils'
+import { count } from 'console'
 
 export const makeMessagesSocket = (config: SocketConfig) => {
 	const {
@@ -74,51 +82,59 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		fetchPrivacySettings,
 		sendNode,
 		groupMetadata,
-		groupToggleEphemeral
+		groupToggleEphemeral,
+		cacheControl
 	} = sock
 
-	const userDevicesCache =
-		config.userDevicesCache ||
-		new NodeCache({
-			stdTTL: DEFAULT_CACHE_TTLS.USER_DEVICES, 
-			useClones: false
-		})
+	const observeMessageStanza = makeMessageStanzaObserver(config.onMessageStanza, logger)
 
-const lidCache = new NodeCache({
-  stdTTL: 3600,       // 1 hour
-  useClones: false
-});
-
-	let mediaConn: Promise<MediaConnInfo>
-	const refreshMediaConn = async (forceGet = false) => {
-		const media = await mediaConn
-		if (!media || forceGet || new Date().getTime() - media.fetchDate.getTime() > media.ttl * 1000) {
-			mediaConn = (async () => {
-				const result = await query({
-					tag: 'iq',
-					attrs: {
-						type: 'set',
-						xmlns: 'w:m',
-						to: S_WHATSAPP_NET
-					},
-					content: [{ tag: 'media_conn', attrs: {} }]
-				})
-				const mediaConnNode = getBinaryNodeChild(result, 'media_conn')
-				const node: MediaConnInfo = {
-					hosts: getBinaryNodeChildren(mediaConnNode, 'host').map(({ attrs }) => ({
-						hostname: attrs.hostname,
-						maxContentLengthBytes: +attrs.maxContentLengthBytes
-					})),
-					auth: mediaConnNode!.attrs.auth,
-					ttl: +mediaConnNode!.attrs.ttl,
-					fetchDate: new Date()
-				}
-				logger.debug('fetched media conn')
-				return node
-			})()
+	// one device cache per socket (see makeDevicesCache); closed with the connection so its timer does not outlive it
+	const devicesCache = makeDevicesCache()
+	const rejectedKeyQueries = new WeakSet<Error>()
+	ev.on('connection.update', ({ connection }) => {
+		if (connection === 'close') {
+			devicesCache.close()
 		}
+	})
 
-		return mediaConn
+	let mediaConn: MediaConnInfo | undefined
+	let mediaConnRequest: Promise<MediaConnInfo> | undefined
+	const hasValidMediaAuth = (media: MediaConnInfo) =>
+		Date.now() - media.fetchDate.getTime() < (media.authTTL ?? media.ttl) * 1000
+
+	const refreshMediaConn = async (forceGet = false) => {
+		if (mediaConnRequest) return mediaConnRequest
+		if (!forceGet && mediaConn && hasValidMediaAuth(mediaConn)) return mediaConn
+
+		mediaConnRequest = query({
+			tag: 'iq',
+			attrs: { type: 'set', xmlns: 'w:m', to: S_WHATSAPP_NET },
+			content: [{ tag: 'media_conn', attrs: {} }]
+		}, 5_000).then(result => {
+			const node = getBinaryNodeChild(result, 'media_conn')
+			if (!node?.attrs.auth) throw new Boom('Missing media connection authorization')
+			mediaConn = {
+				hosts: getBinaryNodeChildren(node, 'host').map(({ attrs }) => ({
+					hostname: attrs.hostname,
+					maxContentLengthBytes: +attrs.maxContentLengthBytes
+				})),
+				auth: node.attrs.auth,
+				ttl: +node.attrs.ttl,
+				authTTL: node.attrs.auth_ttl === undefined ? undefined : +node.attrs.auth_ttl,
+				fetchDate: new Date()
+			}
+			logger.debug('fetched media conn')
+			return mediaConn
+		}).catch(error => {
+			if (mediaConn && hasValidMediaAuth(mediaConn)) {
+				logger.warn('media connection refresh failed, reusing valid authorization')
+				return mediaConn
+			}
+			throw error
+		}).finally(() => {
+			mediaConnRequest = undefined
+		})
+		return mediaConnRequest
 	}
 
 	/**
@@ -191,7 +207,12 @@ const lidCache = new NodeCache({
 	}
 
 	/** Fetch all the devices we've to send a message to */
-	const getUSyncDevices = async (jids: string[], useCache: boolean, ignoreZeroDevices: boolean) => {
+	const getUSyncDevices = async (
+		jids: string[],
+		useCache: boolean,
+		ignoreZeroDevices: boolean,
+		groupDevices?: boolean
+	) => {
 		const deviceResults: JidWithDevice[] = []
 
 		if (!useCache) {
@@ -203,21 +224,25 @@ const lidCache = new NodeCache({
 
 		for (let jid of jids) {
 			const user = jidDecode(jid)?.user
-			jid = jidNormalizedUser(jid)
-			if (useCache) {
-				const devices = userDevicesCache.get<JidWithDevice[]>(user!)
-				if (devices) {
-					deviceResults.push(...devices)
 
-					logger.trace({ user }, 'using cache for devices')
-				} else {
-					toFetch.push(jid)
+			jid = jidNormalizedUser(jid)
+
+			let labelLid: string = groupDevices ? `group-${jid}` : jid
+			if (!isLidUser(jid)) {
+				const liduser = await getLid(jid)
+				if (liduser) {
+					labelLid = groupDevices ? `group-${liduser}` : jid
 				}
+			}
+
+			const devices = useCache && devicesCache.get(labelLid) as JidWithDevice[]
+			if (devices) {
+				deviceResults.push(...devices)
+				logger.trace({ user }, 'using cache for devices')
 			} else {
 				toFetch.push(jid)
 			}
 		}
-
 		if (!toFetch.length) {
 			return deviceResults
 		}
@@ -227,30 +252,40 @@ const lidCache = new NodeCache({
 		for (const jid of toFetch) {
 			query.withUser(new USyncUser().withId(jid))
 		}
-
-		const result = await sock.executeUSyncQuery(query)
+		const ignoreErrors: boolean = true
+		const result = await sock.executeUSyncQuery(query, ignoreErrors)
 
 		if (result) {
-			const extracted = extractDeviceJids(result?.list, authState.creds.me!.id, ignoreZeroDevices, authState.creds.me?.lid)
+			const extracted = extractDeviceJids(
+				result?.list,
+				authState.creds.me!.id,
+				ignoreZeroDevices,
+				authState.creds.me?.lid
+			)
+
 			const deviceMap: { [_: string]: JidWithDevice[] } = {}
 
 			for (const item of extracted) {
-				deviceMap[item.user] = deviceMap[item.user] || []
-				deviceMap[item.user].push(item)
+				const key = item.jid || item.user
+
+				deviceMap[key] = deviceMap[key] || []
+				deviceMap[key].push(item)
 
 				deviceResults.push(item)
-			}
-
-			for (const key in deviceMap) {
-				userDevicesCache.set(key, deviceMap[key])
+				let labelLid: string = groupDevices ? `group-${key}` : key
+				if (!isLidUser(key)) {
+					const liduser = await getLid(key)
+					if (liduser) {
+						labelLid = groupDevices ? `group-${liduser}` : key
+					}
+				}
+				devicesCache.set(labelLid, deviceMap[key])
 			}
 		}
-
 		return deviceResults
 	}
 
-	
-	const assertSessions = async (jids: string[], force: boolean, lids?: string) => {
+	const assertSessions = async (jids: string[], force: boolean, lids?: string, timeoutMs?: number) => {
 		let didFetchNewSession = false
 		const melid = jidNormalizedUser(authState.creds.me?.lid)
 		const meid = jidNormalizedUser(authState.creds.me?.id)
@@ -258,11 +293,12 @@ const lidCache = new NodeCache({
 		if (force) {
 			jidsRequiringFetch = jids
 		} else {
-
-			const addrs = jids.map(jid => signalRepository.jidToSignalProtocolAddress(convertlidDevice(jid,lids,meid,melid)))
+			const addrs = jids.map(jid =>
+				signalRepository.jidToSignalProtocolAddress(convertlidDevice(jid, lids, meid, melid))
+			)
 			const sessions = await authState.keys.get('session', addrs)
 			for (const jid of jids) {
-				const signalId = signalRepository.jidToSignalProtocolAddress(convertlidDevice(jid,lids,meid,melid))
+				const signalId = signalRepository.jidToSignalProtocolAddress(convertlidDevice(jid, lids, meid, melid))
 				if (!sessions[signalId]) {
 					jidsRequiringFetch.push(jid)
 				}
@@ -288,6 +324,11 @@ const lidCache = new NodeCache({
 						}))
 					}
 				]
+			}, timeoutMs).catch(err => {
+				if (err instanceof Boom && err.data === 400 && err.message === 'bad-request') {
+					rejectedKeyQueries.add(err)
+				}
+				throw err
 			})
 			await parseAndInjectE2ESessions(result, signalRepository, lids, meid, melid)
 
@@ -317,7 +358,7 @@ const lidCache = new NodeCache({
 		const msgId = await relayMessage(meJid, protocolMessage, {
 			additionalAttributes: {
 				category: 'peer',
-				// eslint-disable-next-line camelcase
+
 				push_priority: 'high_force'
 			}
 		})
@@ -325,7 +366,15 @@ const lidCache = new NodeCache({
 		return msgId
 	}
 
-	const createParticipantNodes = async (jids: string[], message: proto.IMessage, extraAttrs?: BinaryNode['attrs'], lid?, meid?, melid?) => {
+	const createParticipantNodes = async (
+		jids: string[],
+		message: proto.IMessage,
+		extraAttrs?: BinaryNode['attrs'],
+		lid?,
+		meid?,
+		melid?,
+		peerJid?: string
+	) => {
 		let patched = await patchMessageBeforeSending(message, jids)
 		if (!Array.isArray(patched)) {
 			patched = jids ? jids.map(jid => ({ recipientJid: jid, ...patched })) : [patched]
@@ -341,7 +390,10 @@ const lidCache = new NodeCache({
 				}
 
 				const bytes = encodeWAMessage(patchedMessage)
-				const { type, ciphertext } = await signalRepository.encryptMessage({ jid: convertlidDevice(jid,lid,meid,melid), data: bytes })
+				const { type, ciphertext } = await signalRepository.encryptMessage({
+					jid: convertlidDevice(jid, lid, meid, melid, peerJid),
+					data: bytes
+				})
 				if (type === 'pkmsg') {
 					shouldIncludeDeviceIdentity = true
 				}
@@ -366,28 +418,21 @@ const lidCache = new NodeCache({
 		)
 		return { nodes, shouldIncludeDeviceIdentity }
 	}
+	const getLid = async (jid: string): Promise<string | undefined> => {
+		if (!isJidUser(jid)) return
+		const userQuery = jidNormalizedUser(jid)
+		const cached = caches.lidCache.get(userQuery)
+		if (typeof cached === 'string' && /^\d+@lid$/.test(cached)) return cached
 
-	const getLid = async (jid: string): Promise<string | null> => {
-	const cachedLid = lidCache.get(jid);
-	if (cachedLid) {
-		return cachedLid;
-	}	
-	const usyncQuery = new USyncQuery()
-		.withContactProtocol()
-		.withLIDProtocol()
-		.withUser(new USyncUser().withPhone(jid.split('@')[0]));	
-	const results = await sock.executeUSyncQuery(usyncQuery);	
-	if (results?.list) {
-		const maybeLid = results.list[0]?.lid;	
-		if (typeof maybeLid === 'string') {
-		lidCache.set(jid, maybeLid);
-		return maybeLid;
+		const usyncQuery = new USyncQuery().withContactProtocol().withLIDProtocol()
+		usyncQuery.withUser(new USyncUser().withPhone(userQuery.split('@')[0]))
+		const results = await sock.executeUSyncQuery(usyncQuery)
+		const mapped = results?.list?.[0]?.lid
+		if (typeof mapped === 'string' && /^\d+@lid$/.test(mapped)) {
+			caches.lidCache.set(userQuery, mapped)
+			return mapped
 		}
 	}
-	return null;
-	};
-
-
 
 	const relayMessage = async (
 		jid: string,
@@ -400,48 +445,26 @@ const lidCache = new NodeCache({
 			useUserDevicesCache,
 			useCachedGroupMetadata,
 			statusJidList,
-			isretry
-		}: MessageRelayOptions,
-	
+			isretry,
+			skipBizNode
+		}: MessageRelayOptions
 	) => {
 		const meId = authState.creds.me!.id
-		const meLid =  authState.creds.me!.lid || authState.creds.me!.id		
-		const lidattrs = jidDecode(authState.creds.me?.lid);
+		const meLid = authState.creds.me!.lid || authState.creds.me!.id
+		const lidattrs = jidDecode(authState.creds.me?.lid)
 		const jlidUser = lidattrs?.user
-		let  lids: string
-				if(isJidUser(jid) || isJidUser(participant?.jid) )
-				{
-					const userQuery =  jidNormalizedUser(participant?.jid || jid)
+		let lids: string | undefined = undefined
 
-					if(!isLidUser(userQuery))
-						{
+		lids = await getLid(jidNormalizedUser(participant?.jid || jid))
 
-                        const verify = await caches.lidCache.get(userQuery);					
-						if(verify){ 
-							lids = verify
-						}
-						else
-						{	const usyncQuery = new USyncQuery().withContactProtocol().withLIDProtocol()
-							 usyncQuery.withUser(new USyncUser().withPhone(userQuery.split('@')[0]))
-							const results = await sock.executeUSyncQuery(usyncQuery)
-						if (results?.list) {
-							const maybeLid = results.list[0]?.lid;
-								if (typeof maybeLid === 'string') {
-								caches.lidCache.set(userQuery,maybeLid)
-								lids = maybeLid;								
-								}					
-						   }
-						}
-					}
-			}
 		const { user, server } = jidDecode(jid)!
 		const statusJid = 'status@broadcast'
 		const isGroup = server === 'g.us'
 		const isStatus = jid === statusJid
-		const isLid = server === 'lid'				
+		const isLid = server === 'lid'
 		const isNewsletter = server === 'newsletter'
 
-		let shouldIncludeDeviceIdentity = false		
+		let shouldIncludeDeviceIdentity = false
 
 		msgId = msgId || generateMessageIDV2(sock.user?.id)
 		useUserDevicesCache = useUserDevicesCache !== false
@@ -451,146 +474,39 @@ const lidCache = new NodeCache({
 		const destinationJid = !isStatus ? jidEncode(user, isLid ? 'lid' : isGroup ? 'g.us' : 's.whatsapp.net') : statusJid
 		const binaryNodeContent: BinaryNode[] = []
 		const devices: JidWithDevice[] = []
-		
+
+		let reportingMessage: proto.IMessage | undefined
+
 		const meMsg: proto.IMessage = {
 			deviceSentMessage: {
 				destinationJid,
 				message
 			}
 		}
-		   
+
 		const extraAttrs = {}
-
-		const normalizedContent = normalizeMessageContent(message)
-		
-		const getButtonType = (msg: typeof normalizedContent) => {
-			if (msg?.listMessage) {
-				return 'list'
-			} else if (msg?.buttonsMessage) {
-				return 'buttons'
-			} else if (msg?.interactiveMessage?.nativeFlowMessage) {
-				return 'native_flow'
-			}
-			return undefined
-		}
-
-		const getButtonArgs = (msg: typeof normalizedContent): BinaryNode => {
-			const nativeFlow = msg?.interactiveMessage?.nativeFlowMessage
-			const firstButtonName = nativeFlow?.buttons?.[0]?.name
-			const nativeFlowSpecials = [
-				'mpm', 'cta_catalog', 'send_location',
-				'call_permission_request', 'wa_payment_transaction_details',
-				'automated_greeting_message_view_catalog'
-			]
-
-			if (nativeFlow && (firstButtonName === 'review_and_pay' || firstButtonName === 'payment_info')) {
-				return {
-					tag: 'biz',
-					attrs: {
-						native_flow_name: firstButtonName === 'review_and_pay' ? 'order_details' : firstButtonName
-					}
-				}
-			} else if (nativeFlow && nativeFlowSpecials.includes(firstButtonName!)) {
-				return {
-					tag: 'biz',
-					attrs: {
-						actual_actors: '2',
-						host_storage: '2',
-						privacy_mode_ts: unixTimestampSeconds().toString()
-					},
-					content: [{
-						tag: 'interactive',
-						attrs: {
-							type: 'native_flow',
-							v: '1'
-						},
-						content: [{
-							tag: 'native_flow',
-							attrs: {
-								v: '2',
-								name: firstButtonName!
-							}
-						}]
-					},
-					{
-						tag: 'quality_control',
-						attrs: {
-							source_type: 'third_party'
-						}
-					}]
-				}
-			} else if (nativeFlow || msg?.buttonsMessage) {
-				return {
-					tag: 'biz',
-					attrs: {
-						actual_actors: '2',
-						host_storage: '2',
-						privacy_mode_ts: unixTimestampSeconds().toString()
-					},
-					content: [{
-						tag: 'interactive',
-						attrs: {
-							type: 'native_flow',
-							v: '1'
-						},
-						content: [{
-							tag: 'native_flow',
-							attrs: {
-								v: '9',
-								name: 'mixed'
-							}
-						}]
-					},
-					{
-						tag: 'quality_control',
-						attrs: {
-							source_type: 'third_party'
-						}
-					}]
-				}
-			} else if (msg?.listMessage) {
-				return {
-					tag: 'biz',
-					attrs: {
-						actual_actors: '2',
-						host_storage: '2',
-						privacy_mode_ts: unixTimestampSeconds().toString()
-					},
-					content: [{
-						tag: 'list',
-						attrs: {
-							v: '2',
-							type: 'product_list'
-						}
-					},
-					{
-						tag: 'quality_control',
-						attrs: {
-							source_type: 'third_party'
-						}
-					}]
-				}
-			} else {
-				return {
-					tag: 'biz',
-					attrs: {
-						actual_actors: '2',
-						host_storage: '2',
-						privacy_mode_ts: unixTimestampSeconds().toString()
-					}
-				}
-			}
-		}
-
-		const buttonType = getButtonType(normalizedContent)
-
+		/*
 		if (participant) {
-	
 			if (!isGroup && !isStatus) {
 				additionalAttributes = { ...additionalAttributes, device_fanout: 'false' }
 			}
-			const { user, device, } = jidDecode(participant.jid)!
-			devices.push({ user, device, jid: jidNormalizedUser(participant.jid) })	
+			const { user, device } = jidDecode(participant.jid)!
+			devices.push({ user, device: device || 0, jid: jidNormalizedUser(participant.jid) })
+		}
+		*/
+
+		let issueTokenAfterSend = false
+		// TCTOKEN-PERSIST-1 (WorkZap): a mensagem sai DENTRO da transação; se depois disso o commit das chaves esgotar as
+		// tentativas, a mensagem já foi enviada — registra a falha de persistência e devolve o msgId (o app não pode
+		// tratar como falha do envio e reenviar a mesma mensagem).
+		let stanzaSent = false
+		const tolerateCommitFailureAfterSend = (err: unknown) => {
+			if (stanzaSent && isKeyStoreError(err) && err.op === 'commit') {
+				logger.error({ msgId, mutations: (err as any).mutations }, 'message sent, but signal keys failed to persist')
+				return
+			}
+
+			throw err
 		}
 
 		await authState.keys.transaction(async () => {
@@ -598,13 +514,12 @@ const lidCache = new NodeCache({
 			if (mediaType) {
 				extraAttrs['mediatype'] = mediaType
 			}
-
 			if (isNewsletter) {
 				const patched = patchMessageBeforeSending ? await patchMessageBeforeSending(message, []) : message
 				const bytes = encodeNewsletterMessage(patched as proto.IMessage)
 				binaryNodeContent.push({
 					tag: 'plaintext',
-					attrs: {},
+					attrs: mediaType ? { mediatype: mediaType } : {},
 					content: bytes
 				})
 				const stanza: BinaryNode = {
@@ -612,13 +527,14 @@ const lidCache = new NodeCache({
 					attrs: {
 						to: jid,
 						id: msgId,
-						type: getMessageType(message),
+						type: getNewsletterMessageType(message),
 						...(additionalAttributes || {})
 					},
 					content: binaryNodeContent
 				}
 				logger.debug({ msgId }, `sending newsletter message to ${jid}`)
 				await sendNode(stanza)
+				stanzaSent = true
 				return
 			}
 
@@ -626,7 +542,103 @@ const lidCache = new NodeCache({
 				extraAttrs['decrypt-fail'] = 'hide'
 			}
 
-			if (isGroup || isStatus) {
+			if (isGroup && participant) {
+				let groupData = useCachedGroupMetadata && cachedGroupMetadata ? await cachedGroupMetadata(jid) : undefined
+				if (!(groupData && Array.isArray(groupData?.participants))) {
+					groupData = await groupMetadata(jid)
+				}
+
+				additionalAttributes = {
+					...additionalAttributes,
+					addressing_mode: groupData?.addressingMode || 'pn'
+				}
+
+				const patched = await patchMessageBeforeSending(message)
+				if (Array.isArray(patched)) {
+					throw new Boom('Per-jid patching is not supported in groups')
+				}
+
+				reportingMessage = patched
+				const bytes = encodeWAMessage(patched)
+				const { senderKeyDistributionMessage } = await signalRepository.encryptGroupMessage({
+					group: destinationJid,
+					data: bytes,
+					meId: meLid
+				})
+
+				const messageToSend: proto.IMessage = {
+					...patched,
+					senderKeyDistributionMessage: {
+						axolotlSenderKeyDistributionMessage: senderKeyDistributionMessage,
+						groupId: destinationJid
+					}
+				}
+
+				const { type, ciphertext } = await signalRepository.encryptMessage({
+					jid: convertlidDevice(participant.jid, lids, meId, meLid),
+					data: encodeWAMessage(messageToSend)
+				})
+
+				if (type === 'pkmsg') {
+					shouldIncludeDeviceIdentity = true
+				}
+
+				binaryNodeContent.push({
+					tag: 'enc',
+					attrs: {
+						v: '2',
+						type,
+						count: (participant.count || 1).toString(),
+						...extraAttrs
+					},
+					content: ciphertext
+				})
+			} else if (participant && !isGroup && !isStatus && !isNewsletter) {
+				additionalAttributes = {
+					...additionalAttributes,
+					device_fanout: 'false'
+				}
+
+				const patchedForReporting = await patchMessageBeforeSending(message, [jid])
+				reportingMessage = Array.isArray(patchedForReporting)
+					? patchedForReporting.find(item => item.recipientJid === jid) || patchedForReporting[0]
+					: patchedForReporting
+
+				const isParticipantLid = isLidUser(participant.jid)
+				const isMe =
+					areJidsSameUser(participant.jid, isParticipantLid ? meLid : meId) ||
+					areJidsSameUser(participant.jid, meId) ||
+					areJidsSameUser(participant.jid, meLid)
+
+				const messageToSend: proto.IMessage = isMe
+					? {
+							deviceSentMessage: {
+								destinationJid,
+								message
+							}
+						}
+					: message
+
+				const { type, ciphertext } = await signalRepository.encryptMessage({
+					jid: convertlidDevice(participant.jid, lids, meId, meLid),
+					data: encodeWAMessage(messageToSend)
+				})
+
+				if (type === 'pkmsg') {
+					shouldIncludeDeviceIdentity = true
+				}
+
+				binaryNodeContent.push({
+					tag: 'enc',
+					attrs: {
+						v: '2',
+						type,
+						count: (participant.count || 1).toString(),
+						...extraAttrs
+					},
+					content: ciphertext
+				})
+			} else if (isGroup || isStatus) {
 				const [groupData, senderKeyMap] = await Promise.all([
 					(async () => {
 						let groupData = useCachedGroupMetadata && cachedGroupMetadata ? await cachedGroupMetadata(jid) : undefined
@@ -648,26 +660,32 @@ const lidCache = new NodeCache({
 					})()
 				])
 
+				let participantsList: string[] = []
+
 				if (!participant) {
-				   const participantsList = (groupData && !isStatus) ? groupData.participants.map(p => p.lid || p.id): [];
-					if (isStatus && statusJidList) {
-						participantsList.push(...statusJidList)
-					}
+					participantsList = groupData && !isStatus ? groupData.participants.map(p => p.lid || p.id) : []
+				} else {
+					const dev = jidDecode(participant.jid)
+					devices.push({ user: dev?.user!, device: dev?.device, jid: dev?.jid })
+				}
+				if (isStatus && statusJidList) {
+					participantsList.push(...statusJidList)
+				}
 
-					if (!isStatus) {
-						additionalAttributes = {
-							...additionalAttributes,
-							addressing_mode: groupData?.addressingMode || 'pn'
-						}
+				if (!isStatus) {
+					additionalAttributes = {
+						...additionalAttributes,
+						addressing_mode: groupData?.addressingMode || 'pn'
 					}
-
-					const additionalDevices = await getUSyncDevices(participantsList, !!useUserDevicesCache, false)
+				}
+				if (!isretry) {
+					const additionalDevices = await getUSyncDevices(participantsList, !!useUserDevicesCache, false, true)
 					devices.push(...additionalDevices)
-					const Mephone = additionalDevices.some(d => d.user === jlidUser && d.device === 0);
+					const Mephone = additionalDevices.some(d => d.user === jlidUser && d.device === 0)
 					if (!Mephone) {
-						devices.push({ user: jlidUser!, device: 0, jid: jidNormalizedUser(meLid) });
+						devices.push({ user: jlidUser!, device: 0, jid: jidNormalizedUser(meLid) })
+						devices.push({ user: user, device: 0, jid: jidNormalizedUser(meId) })
 					}
-
 				}
 
 				const patched = await patchMessageBeforeSending(message)
@@ -677,24 +695,21 @@ const lidCache = new NodeCache({
 				}
 
 				const bytes = encodeWAMessage(patched)
+				reportingMessage = patched
 
 				const { ciphertext, senderKeyDistributionMessage } = await signalRepository.encryptGroupMessage({
 					group: destinationJid,
 					data: bytes,
-					meId:meLid
+					meId: meLid
 				})
 
 				const senderKeyJids: string[] = []
-					for(const { user, device, jid } of devices) {
-						const server = jidDecode(jid)?.server || 'lid' ;
-						const senderId = jidEncode(user, server, device)					
-						senderKeyJids.push(senderId)
-						senderKeyMap[senderId] = true
-					
-						
+				for (const { user, device, jid } of devices) {
+					const server = jidDecode(jid)?.server || 'lid'
+					const senderId = jidEncode(user, server, device)
+					senderKeyJids.push(senderId)
+					senderKeyMap[senderId] = true
 				}
-				
-				
 
 				// if there are some participants with whom the session has not been established
 				// if there are, we re-send the senderkey
@@ -707,8 +722,11 @@ const lidCache = new NodeCache({
 							groupId: destinationJid
 						}
 					}
-
-					await assertSessions(senderKeyJids, isretry ? true : false, lids)
+					const force = !!participant?.jid && !caches.forceSession.get(participant.jid)
+					if (force) {
+						caches.forceSession.set(participant!.jid, true)
+					}
+					await assertSessions(senderKeyJids, force, lids)
 
 					const result = await createParticipantNodes(senderKeyJids, senderKeyMsg, extraAttrs, lids, meId, meLid)
 					shouldIncludeDeviceIdentity = shouldIncludeDeviceIdentity || result.shouldIncludeDeviceIdentity
@@ -718,64 +736,72 @@ const lidCache = new NodeCache({
 
 				binaryNodeContent.push({
 					tag: 'enc',
-					attrs: { v: '2', type: 'skmsg' },
+					attrs: {
+						v: '2',
+						type: 'skmsg'
+						//...(participant?.jid && { count: participant.count.toString() })
+					},
 					content: ciphertext
 				})
 
 				await authState.keys.set({ 'sender-key-memory': { [jid]: senderKeyMap } })
 			} else {
-							
 				const { user: meUser, device: meDevice } = jidDecode(meId)!
-					
-				
-					if(!participant) {				
-				
-						devices.push({ user, device:0, jid })						
-						if(meDevice !== undefined && meDevice !== 0) {						
-						   
-						   if(isLidUser(jid) && jlidUser)
-						   {							
-							devices.push({ user: jlidUser, device: 0, jid:  jidNormalizedUser(meLid)});
-							const additionalDevices = await getUSyncDevices([ jid, meLid], !!useUserDevicesCache, true);
-							devices.push(...additionalDevices);							
-						   }
-						   else
-						   {
-						   devices.push({ user: meUser, device:0, jid:  jidNormalizedUser(meId)});						   
-						   const additionalDevices = await getUSyncDevices([ jid, meId], !!useUserDevicesCache, true)
-						   devices.push(...additionalDevices);	
-						   }					
-						
-					}
-						
-				}
+				const patchedForReporting = await patchMessageBeforeSending(message, [jid])
+				reportingMessage = Array.isArray(patchedForReporting)
+					? patchedForReporting.find(item => item.recipientJid === jid) || patchedForReporting[0]
+					: patchedForReporting
 
-					const allJids: string[] = []
-					const meJids: string[] = []
-					const otherJids: string[] = []
-					for(const { user, device, jid} of devices) {
-						const isMe = user === meUser
-						const ismeLid = user ===jlidUser						
-						const server = jidDecode(jid)?.server || 'lid' ;
-						const senderId = jidEncode(user, server, device)
-						if (isMe || ismeLid) {							
-								meJids.push(senderId);
-							}
-							else
-							{                 
-								otherJids.push(senderId);							
-							}
-						   allJids.push(senderId)
+				let meJids: string[] = []
+				let otherJids: string[] = []
+
+				if (meDevice !== undefined && meDevice !== 0) {
+					const self = isLid ? meLid : meId
+					const selfUser = isLid ? jlidUser! : meUser
+					const prepareDevices = async (useCache: boolean, refreshing: boolean) => {
+						const list = await getUSyncDevices([jid, self], useCache, false)
+						if (!list.some(d => d.user === selfUser && d.device === 0)) {
+							list.push({ user: selfUser, device: 0, jid: jidNormalizedUser(self) })
+						}
+						const own: string[] = []
+						const others: string[] = []
+						const allJids: string[] = []
+						for (const device of list) {
+							const server = jidDecode(device.jid)?.server || 'lid'
+							const id = jidEncode(device.user, server, device.device)
+							const targets = device.user === meUser || device.user === jlidUser ? own : others
+							targets.push(id)
+							// Request direct-message pre-keys under the same device address used
+							// for encryption. The envelope and participant nodes keep their original JIDs.
+							allJids.push(convertlidDevice(id, lids, meId, meLid, jid))
+						}
+						if (refreshing && !others.length) {
+							throw new Error('No recipient devices after refreshing device list')
+						}
+						await assertSessions([...new Set(allJids)], false)
+						meJids = own
+						otherJids = others
 					}
-			  
-					await assertSessions(allJids, isretry ? true : false, lids);
+
+					try {
+						await prepareDevices(!!useUserDevicesCache, false)
+					} catch (err) {
+						if (!useUserDevicesCache || isretry || user === meUser || user === jlidUser ||
+							!rejectedKeyQueries.has(err)) {
+							throw err
+						}
+						logger.info('key query rejected; refreshing direct-message devices once')
+						await prepareDevices(false, true)
+						logger.info('direct-message sessions ready after device refresh')
+					}
+				}
 
 				const [
 					{ nodes: meNodes, shouldIncludeDeviceIdentity: s1 },
 					{ nodes: otherNodes, shouldIncludeDeviceIdentity: s2 }
 				] = await Promise.all([
-					createParticipantNodes(meJids, meMsg, extraAttrs, lids, meId, meLid),
-					createParticipantNodes(otherJids, message, extraAttrs, lids, meId, meLid)
+					createParticipantNodes(meJids, meMsg, extraAttrs, lids, meId, meLid, jid),
+					createParticipantNodes(otherJids, message, extraAttrs, lids, meId, meLid, jid)
 				])
 				participants.push(...meNodes)
 				participants.push(...otherNodes)
@@ -798,6 +824,17 @@ const lidCache = new NodeCache({
 				}
 			}
 
+			// group status (story posted inside a group) requires a <meta is_group_status="true"> node
+			const msgProto = message as proto.IMessage
+			const innerGroupStatus = msgProto?.groupStatusMessage || msgProto?.groupStatusMessageV2
+			if (innerGroupStatus) {
+				binaryNodeContent.push({
+					tag: 'meta',
+					attrs: { is_group_status: 'true' },
+					content: undefined
+				})
+			}
+
 			const stanza: BinaryNode = {
 				tag: 'message',
 				attrs: {
@@ -810,18 +847,22 @@ const lidCache = new NodeCache({
 			// if the participant to send to is explicitly specified (generally retry recp)
 			// ensure the message is only sent to that person
 			// if a retry receipt is sent to everyone -- it'll fail decryption for everyone else who received the msg
+			const isPeerMessage = additionalAttributes?.['category'] === 'peer'
 			if (participant) {
 				if (isJidGroup(destinationJid)) {
 					stanza.attrs.to = destinationJid
-					stanza.attrs.participant = participant.jid				
-				} else if (areJidsSameUser(participant.jid, meId)) {
+					stanza.attrs.participant = participant.jid
+				} else if (areJidsSameUser(participant.jid, meId) || areJidsSameUser(participant.jid, meLid)) {
 					stanza.attrs.to = participant.jid
 					stanza.attrs.recipient = destinationJid
 				} else {
 					stanza.attrs.to = participant.jid
 				}
 			} else {
-				stanza.attrs.to =  destinationJid
+				stanza.attrs.to = destinationJid
+			}
+			if (!isLidUser(destinationJid) && lids && !isPeerMessage) {
+				stanza.attrs.peer_recipient_lid = lids
 			}
 
 			if (shouldIncludeDeviceIdentity) {
@@ -834,20 +875,46 @@ const lidCache = new NodeCache({
 				logger.debug({ jid }, 'adding device identity')
 			}
 
-			const isPeerMessage = additionalAttributes?.['category'] === 'peer'
-			const is1on1Send = !isGroup && !isretry && !isStatus && !isNewsletter && !isPeerMessage
-			const tcTokenJid = lids || destinationJid
-			const contactTcTokenData = is1on1Send ? await authState.keys.get('contacts-tc-token', [tcTokenJid]) : {}
-			const existingTokenEntry = contactTcTokenData[tcTokenJid]
-			let tcTokenBuffer: Buffer | undefined = existingTokenEntry?.token
+			const is1on1Send = !isGroup && !isretry && !participant && !isStatus && !isNewsletter && !isPeerMessage &&
+				isTcTokenUser(destinationJid) && !normalizeMessageContent(message)?.protocolMessage &&
+				jidNormalizedUser(destinationJid) !== jidNormalizedUser(meId) &&
+				jidNormalizedUser(lids || destinationJid) !== jidNormalizedUser(meLid)
+			const storedToken = is1on1Send
+				? await getTcToken({ keys: authState.keys, jid: destinationJid, lid: lids })
+				: undefined
+			const tcTokenBuffer = storedToken?.entry?.token
+			const recipientLid = storedToken?.jid
+			if (is1on1Send && !tcTokenBuffer?.length && authState.creds.nctSalt?.length &&
+				recipientLid && isLidUser(recipientLid)) {
+				;(stanza.content as BinaryNode[]).push({
+					tag: 'cstoken', attrs: {},
+					content: Buffer.from(computeCsToken(authState.creds.nctSalt, recipientLid))
+				})
+			}
 
-			if (tcTokenBuffer?.length && isTcTokenExpired(existingTokenEntry?.timestamp)) {
-				logger.debug({ jid: destinationJid, timestamp: existingTokenEntry?.timestamp }, 'tctoken expired, clearing')
-				tcTokenBuffer = undefined
-
+			if (
+				!isNewsletter &&
+				!isretry &&
+				reportingMessage &&
+				reportingMessage?.messageContextInfo?.messageSecret &&
+				shouldIncludeReportingToken(reportingMessage)
+			) {
 				try {
-					await authState.keys.set({ 'contacts-tc-token': { [tcTokenJid]: null } })
-				} catch {}
+					const encoded = encodeWAMessage(reportingMessage)
+					const reportingKey: WAMessageKey = {
+						id: msgId,
+						fromMe: true,
+						remoteJid: destinationJid,
+						participant: participant?.jid
+					}
+					const reportingNode = await getMessageReportingToken(encoded, reportingMessage, reportingKey)
+					if (reportingNode) {
+						;(stanza.content as BinaryNode[]).push(reportingNode)
+						logger.trace({ jid }, 'added reporting token to message')
+					}
+				} catch (error: any) {
+					logger.warn({ jid, trace: error?.stack }, 'failed to attach reporting token')
+				}
 			}
 
 			if (tcTokenBuffer?.length) {
@@ -857,53 +924,102 @@ const lidCache = new NodeCache({
 					content: tcTokenBuffer
 				})
 			}
+			if (isPeerMessage) {
+				const peerAditionalNode: BinaryNode[] = [
+					{
+						tag: 'meta',
+						attrs: { appdata: 'default' }
+					}
+				]
 
+				;(stanza.content as BinaryNode[]).push(...peerAditionalNode)
+			}
 
 			if (additionalNodes && additionalNodes.length > 0) {
 				;(stanza.content as BinaryNode[]).push(...additionalNodes)
 			}
 
-			// Add button node if needed (using pre-calculated buttonType from before transaction)
-			if (!isNewsletter && buttonType) {
-				const buttonsNode = getButtonArgs(normalizedContent)
-				;(stanza.content as BinaryNode[]).push(buttonsNode)
+			// Extract inner message from documentWithCaptionMessage (used by MD patch)
+			const innerMessage = message.documentWithCaptionMessage?.message || message
+			const content = normalizeMessageContent(innerMessage)!
+			const contentType = getContentType(content)!
+
+			const customButtonsNode = getBinaryFilteredButtons(additionalNodes || [])
+
+			if (!customButtonsNode && !skipBizNode && (isJidGroup(jid) || isJidUser(jid) || isLidUser(jid)) && (
+				contentType === 'interactiveMessage' ||
+				contentType === 'buttonsMessage' ||
+				contentType === 'listMessage' ||
+				contentType === 'templateMessage'
+			)) {
+				const bizNode: BinaryNode = { tag: 'biz', attrs: {} }
+
+				const nativeFlow = content.interactiveMessage?.nativeFlowMessage
+
+				const firstButtonName = nativeFlow?.buttons?.[0]?.name
+				const nativeFlowSpecials = [
+					'mpm',
+					'cta_catalog',
+					'send_location',
+					'call_permission_request',
+					'wa_payment_transaction_details',
+					'automated_greeting_message_view_catalog',
+					'payment_info',
+					'review_and_pay'
+				]
+
+				if (nativeFlow && (firstButtonName === 'review_and_pay' || firstButtonName === 'payment_info')) {
+					bizNode.attrs = {
+						native_flow_name: firstButtonName === 'review_and_pay' ? 'order_details' : firstButtonName
+					}
+				} else if (nativeFlow && nativeFlowSpecials.includes(firstButtonName || '')) {
+					// Only works for WhatsApp Original, not WhatsApp Business
+					bizNode.content = [
+						{
+							tag: 'interactive',
+							attrs: { type: 'native_flow', v: '1' },
+							content: [{ tag: 'native_flow', attrs: { v: '2', name: firstButtonName || 'mixed' } }]
+						}
+					]
+				} else if (
+					nativeFlow ||
+					content.buttonsMessage ||
+					content.interactiveMessage?.carouselMessage
+				) {
+					// It works for whatsapp original and whatsapp business
+					bizNode.content = [
+						{
+							tag: 'interactive',
+							attrs: { type: 'native_flow', v: '1' },
+							content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }]
+						}
+					]
+				} else if (content.listMessage) {
+					// list message only support in private chat
+					bizNode.content = [{ tag: 'list', attrs: { type: 'product_list', v: '2' } }]
+				}
+
+				;(stanza.content as BinaryNode[]).push(bizNode)
 			}
 
 			logger.debug({ msgId }, `sending message to ${participants.length} devices`)
 
+			// the final stanza, exactly as handed to sendNode; the observer runs only after sendNode was called
+			observeMessageStanza?.(stanza)
 			await sendNode(stanza)
-			if (is1on1Send && shouldSendNewTcToken(existingTokenEntry?.senderTimestamp)) {
-				const issueTimestamp = unixTimestampSeconds()
-				await getPrivacyTokens([lids || destinationJid], issueTimestamp)
-					.then(async result => {
-						// Store any tokens the server returned in the IQ response.
-						// Note: onNewJidStored not passed — the pruning index lives in messages-recv
-						// (higher layer). This is benign: fire-and-forget only runs for contacts
-						// we're actively messaging, so their JIDs will be tracked via the receive path.
-						await storeTcTokensFromIqResult({
-							result,
-							fallbackJid: tcTokenJid,
-							keys: authState.keys
-						})
+			stanzaSent = true
 
-						// Persist senderTimestamp to prevent redundant issuances.
-						// WA Web stores tcTokenSenderTimestamp in the chat table unconditionally.
-						const currentData = await authState.keys.get('contacts-tc-token', [tcTokenJid])
-						const currentEntry = currentData[tcTokenJid]
-						await authState.keys.set({
-							'contacts-tc-token': {
-								[tcTokenJid]: {
-									...currentEntry,
-									senderTimestamp: issueTimestamp
-								}
-							}
-						})
-					})
-					.catch(err => {
-						logger.debug({ jid: destinationJid, err: err?.message }, 'fire-and-forget tctoken issuance failed')
-					})
-			}
-		})
+			issueTokenAfterSend = is1on1Send
+		}).catch(tolerateCommitFailureAfterSend)
+
+		// Start only after the message transaction completes. A token IQ failure
+		// must not turn an already-sent message into an application retry.
+		if (issueTokenAfterSend) {
+			void issueTcTokenIfNeeded({
+				keys: authState.keys, jid: destinationJid, lid: lids,
+				issue: (target, timestamp) => getPrivacyTokens([target], timestamp)
+			}).catch(err => logger.warn({ jid: destinationJid, err }, 'privacy token issuance failed'))
+		}
 
 		return msgId
 	}
@@ -916,67 +1032,207 @@ const lidCache = new NodeCache({
 		return 'text'
 	}
 
+	const getNewsletterMessageType = (message: proto.IMessage) => {
+		const normalizedMessage = normalizeMessageContent(message)
+		if (!normalizedMessage) return 'text'
+
+		if (normalizedMessage.reactionMessage || normalizedMessage.encReactionMessage) {
+			return 'reaction'
+		}
+
+		if (
+			normalizedMessage.pollCreationMessage ||
+			normalizedMessage.pollCreationMessageV2 ||
+			normalizedMessage.pollCreationMessageV3 ||
+			normalizedMessage.pollUpdateMessage
+		) {
+			return 'poll'
+		}
+
+		if (normalizedMessage.eventMessage) {
+			return 'event'
+		}
+
+		if (getMediaType(normalizedMessage) !== '') {
+			return 'media'
+		}
+
+		return 'text'
+	}
+
 	const getMediaType = (message: proto.IMessage) => {
-		if (message.imageMessage) {
+		// unwrap groupStatusMessage / groupStatusMessageV2 / ephemeral / etc so
+		// <enc mediatype="..."> is set when media sits inside a FutureProof wrapper
+		const content = normalizeMessageContent(message) || message
+		if (content.imageMessage) {
 			return 'image'
-		} else if (message.videoMessage) {
-			return message.videoMessage.gifPlayback ? 'gif' : 'video'
-		} else if (message.audioMessage) {
-			return message.audioMessage.ptt ? 'ptt' : 'audio'
-		} else if (message.contactMessage) {
+		} else if (content.videoMessage) {
+			return content.videoMessage.gifPlayback ? 'gif' : 'video'
+		} else if (content.audioMessage) {
+			return content.audioMessage.ptt ? 'ptt' : 'audio'
+		} else if (content.contactMessage) {
 			return 'vcard'
-		} else if (message.documentMessage) {
+		} else if (content.documentMessage) {
 			return 'document'
-		} else if (message.contactsArrayMessage) {
+		} else if (content.contactsArrayMessage) {
 			return 'contact_array'
-		} else if (message.liveLocationMessage) {
+		} else if (content.liveLocationMessage) {
 			return 'livelocation'
-		} else if (message.stickerMessage) {
+		} else if (content.stickerMessage) {
 			return 'sticker'
+		} else if (content.listMessage) {
+			return 'list'
+		} else if (content.listResponseMessage) {
+			return 'list_response'
+		} else if (content.buttonsResponseMessage) {
+			return 'buttons_response'
+		} else if (content.orderMessage) {
+			return 'order'
+		} else if (content.productMessage) {
+			return 'product'
+		} else if (content.interactiveResponseMessage) {
+			return 'native_flow_response'
+		} else if (content.groupInviteMessage) {
+			return 'url'
+		}
+		return ''
+	}
+
+	const getButtonType = (message: proto.IMessage) => {
+		if (message.buttonsMessage) {
+			return 'buttons'
+		} else if (message.buttonsResponseMessage) {
+			return 'buttons_response'
+		} else if (message.interactiveResponseMessage) {
+			return 'interactive_response'
 		} else if (message.listMessage) {
 			return 'list'
 		} else if (message.listResponseMessage) {
 			return 'list_response'
-		} else if (message.buttonsResponseMessage) {
-			return 'buttons_response'
-		} else if (message.orderMessage) {
-			return 'order'
-		} else if (message.productMessage) {
-			return 'product'
-		} else if (message.interactiveResponseMessage) {
-			return 'native_flow_response'
-		} else if (message.groupInviteMessage) {
-			return 'url'
+		} else if (message.interactiveMessage?.nativeFlowMessage) {
+			return 'native_flow'
 		}
 	}
 
-		const getButtonType = (message: proto.IMessage) => {
-		if(message.buttonsMessage) {
-			return 'buttons'
-		} else if(message.buttonsResponseMessage) {
-			return 'buttons_response'
-		} else if(message.interactiveResponseMessage) {
-			return 'interactive_response'
-		} else if(message.listMessage) {
-			return 'list'
-		} else if(message.listResponseMessage) {
-			return 'list_response'
-		}
-	}
+	const getButtonArgs = (message: proto.IMessage): BinaryNode => {
+		const nativeFlow = message.interactiveMessage?.nativeFlowMessage
+		const firstButtonName = nativeFlow?.buttons?.[0]?.name
+		const nativeFlowSpecials = [
+			'mpm',
+			'cta_catalog',
+			'send_location',
+			'call_permission_request',
+			'wa_payment_transaction_details',
+			'automated_greeting_message_view_catalog'
+		]
 
-	const getButtonArgs = (message: proto.IMessage): BinaryNode['attrs'] => {
-		if(message.templateMessage) {
-			// TODO: Add attributes
-			return {}
-		} else if(message.listMessage) {
-			const type = message.listMessage.listType
-			if(!type) {
-				throw new Boom('Expected list type inside message')
+		if (nativeFlow && (firstButtonName === 'review_and_pay' || firstButtonName === 'payment_info')) {
+			return {
+				tag: 'biz',
+				attrs: {
+					native_flow_name: firstButtonName === 'review_and_pay' ? 'order_details' : firstButtonName
+				}
 			}
-
-			return { v: '2', type: ListType[type].toLowerCase() }
+		} else if (nativeFlow && firstButtonName && nativeFlowSpecials.includes(firstButtonName)) {
+			return {
+				tag: 'biz',
+				attrs: {
+					actual_actors: '2',
+					host_storage: '2',
+					privacy_mode_ts: unixTimestampSeconds().toString()
+				},
+				content: [
+					{
+						tag: 'interactive',
+						attrs: {
+							type: 'native_flow',
+							v: '1'
+						},
+						content: [
+							{
+								tag: 'native_flow',
+								attrs: {
+									v: '2',
+									name: firstButtonName
+								}
+							}
+						]
+					},
+					{
+						tag: 'quality_control',
+						attrs: {
+							source_type: 'third_party'
+						}
+					}
+				]
+			}
+		} else if (nativeFlow || message.buttonsMessage) {
+			// It works for whatsapp original and whatsapp business
+			return {
+				tag: 'biz',
+				attrs: {
+					actual_actors: '2',
+					host_storage: '2',
+					privacy_mode_ts: unixTimestampSeconds().toString()
+				},
+				content: [
+					{
+						tag: 'interactive',
+						attrs: {
+							type: 'native_flow',
+							v: '1'
+						},
+						content: [
+							{
+								tag: 'native_flow',
+								attrs: {
+									v: '9',
+									name: 'mixed'
+								}
+							}
+						]
+					},
+					{
+						tag: 'quality_control',
+						attrs: {
+							source_type: 'third_party'
+						}
+					}
+				]
+			}
+		} else if (message.listMessage) {
+			return {
+				tag: 'biz',
+				attrs: {
+					actual_actors: '2',
+					host_storage: '2',
+					privacy_mode_ts: unixTimestampSeconds().toString()
+				},
+				content: [
+					{
+						tag: 'list',
+						attrs: {
+							v: '2',
+							type: 'product_list'
+						}
+					},
+					{
+						tag: 'quality_control',
+						attrs: {
+							source_type: 'third_party'
+						}
+					}
+				]
+			}
 		} else {
-			return {}
+			return {
+				tag: 'biz',
+				attrs: {
+					actual_actors: '2',
+					host_storage: '2',
+					privacy_mode_ts: unixTimestampSeconds().toString()
+				}
+			}
 		}
 	}
 
@@ -1026,6 +1282,8 @@ const lidCache = new NodeCache({
 		sendPeerDataOperationMessage,
 		createParticipantNodes,
 		getUSyncDevices,
+		getLid,
+		devicesCache,
 		updateMediaMessage: async (message: proto.IWebMessageInfo) => {
 			const content = assertMediaContent(message.message)
 			const mediaKey = content.mediaKey!
@@ -1144,6 +1402,8 @@ const lidCache = new NodeCache({
 					)
 				}
 
+				fullMsg.message = patchMessageForMdIfRequired(fullMsg.message!)
+
 				await relayMessage(jid, fullMsg.message!, {
 					messageId: fullMsg.key.id!,
 					useCachedGroupMetadata: options.useCachedGroupMetadata,
@@ -1155,6 +1415,10 @@ const lidCache = new NodeCache({
 					process.nextTick(() => {
 						processingMutex.mutex(() => upsertMessage(fullMsg, 'append'))
 					})
+				}
+
+				if (cacheControl) {
+					//caches.sendMessageCache.set(fullMsg.key.id!, JSON.parse(JSON.stringify(fullMsg)))
 				}
 
 				return fullMsg

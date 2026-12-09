@@ -21,4 +21,11 @@ export interface Contact {
 	 */
 	imgUrl?: string | null
 	status?: string
+	username?: string
+}
+
+export interface ProcessedContact {
+	jid: string
+	exists: boolean
+	lid?: string
 }

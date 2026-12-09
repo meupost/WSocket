@@ -9,7 +9,7 @@ export const makeUSyncSocket = (config: SocketConfig) => {
 
 	const { generateMessageTag, query } = sock
 
-	const executeUSyncQuery = async (usyncQuery: USyncQuery) => {
+	const executeUSyncQuery = async (usyncQuery: USyncQuery, ignoreErrors?: boolean) => {
 		if (usyncQuery.protocols.length === 0) {
 			throw new Boom('USyncQuery must have at least one protocol')
 		}
@@ -60,10 +60,10 @@ export const makeUSyncSocket = (config: SocketConfig) => {
 				}
 			]
 		}
+		const timeoutMs = config.defaultQueryTimeoutMs
+		const result = await query(iq, timeoutMs, ignoreErrors)
 
-		const result = await query(iq)
-
-		return usyncQuery.parseUSyncQueryResult(result)
+		return usyncQuery.parseUSyncQueryResult(result, ignoreErrors)
 	}
 
 	return {

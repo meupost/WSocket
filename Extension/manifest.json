@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Conector WhatsApp",
+  "version": "1.4.3",
+  "description": "Envia sessão do WhatsApp Web ao servidor após login local (passkey/Bluetooth).",
+  "permissions": ["scripting", "tabs", "storage", "windows"],
+  "host_permissions": ["https://web.whatsapp.com/*"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_title": "Conector WhatsApp — clique para abrir/fechar"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*/conectar/*", "https://*/*/conectar/*"],
+      "js": ["content-pair.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

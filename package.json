@@ -1,6 +1,6 @@
 {
-  "name": "baileys",
-  "version": "6.7.18",
+  "name": "Hineken",
+  "version": "7.0.0",
   "description": "A WebSockets library for interacting with WhatsApp Web",
   "keywords": [
     "whatsapp",
@@ -11,13 +11,14 @@
     "url": "git@github.com:WhiskeySockets/Baileys.git"
   },
   "license": "MIT",
-  "author": "Rajeh Taher",
+  "author": "Renato Freitas",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "files": [
     "lib/*",
     "WAProto/*",
-    "engine-requirements.js"
+    "engine-requirements.js",
+    "TCTOKEN.md"
   ],
   "scripts": {
     "build:all": "tsc && typedoc",
@@ -26,7 +27,10 @@
     "changelog:last": "conventional-changelog -p angular -r 2",
     "changelog:preview": "conventional-changelog -p angular -u",
     "changelog:update": "conventional-changelog -p angular -i CHANGELOG.md -s -r 0",
-    "example": "node --inspect -r ts-node/register Example/example.ts",
+    "example": "node -r ts-node/register Example/example.ts",
+    "example:setup": "npm --prefix Example install --ignore-scripts --package-lock=false",
+    "example:check": "tsc --project Example/tsconfig.json --noEmit",
+    "example:test": "node -r ts-node/register Example/test-example.cjs",
     "gen:protobuf": "sh WAProto/GenerateStatics.sh",
     "format": "prettier --write \"src/**/*.{ts,js,json,md}\"",
     "lint": "eslint src --ext .js,.ts",
@@ -43,19 +47,22 @@
     "async-mutex": "^0.5.0",
     "audio-decode": "^2.1.3",
     "axios": "^1.6.0",
+    "jiti": "^2.6.1",
     "libsignal": "github:renatoiub/libsignal-node",
     "lodash": "^4.17.21",
     "music-metadata": "^7.12.3",
     "pino": "^9.6",
     "protobufjs": "^7.2.4",
+    "sqlite": "^5.1.1",
+    "sqlite3": "^5.1.7",
     "ws": "^8.13.0"
   },
   "devDependencies": {
     "@types/jest": "^27.5.1",
     "@types/node": "^16.0.0",
     "@types/ws": "^8.0.0",
-    "@typescript-eslint/eslint-plugin": "^8.32.0",
-    "@typescript-eslint/parser": "^8.32.0",
+    "@typescript-eslint/eslint-plugin": "^8.48.0",
+    "@typescript-eslint/parser": "^8.48.0",
     "@whiskeysockets/eslint-config": "github:renatoiub/eslint-config",
     "conventional-changelog-cli": "^2.2.2",
     "eslint": "^9.31.0",
@@ -74,7 +81,8 @@
     "ts-node": "^10.8.1",
     "typedoc": "^0.27.9",
     "typedoc-plugin-markdown": "4.4.2",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.48.0"
   },
   "peerDependencies": {
     "audio-decode": "^2.1.3",

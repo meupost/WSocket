@@ -9,6 +9,30 @@ import { Label } from './Label'
 import { LabelAssociation } from './LabelAssociation'
 import { MessageUpsertType, MessageUserReceiptUpdate, WAMessage, WAMessageKey, WAMessageUpdate } from './Message'
 import { ConnectionState } from './State'
+import type { BinaryNode } from '../WABinary'
+
+export type PairPasskeyRequestEvent = {
+	publicKey?: Uint8Array | Record<string, unknown>
+	raw?: BinaryNode
+}
+
+export type PairPasskeyConfirmationEvent = {
+	code?: string
+	skipHandoffUX?: boolean
+	raw?: BinaryNode
+}
+
+export type PairPasskeyErrorEvent = {
+	error: Error
+	continuation?: boolean
+	raw?: BinaryNode
+}
+
+export type ParticipantInfo = {
+	jid: string
+	phone_number?: string
+	username?: string
+}
 
 export type BaileysEventMap = {
 	/** connection state has been updated -- WS closed, opened, connecting etc. */
@@ -55,7 +79,12 @@ export type BaileysEventMap = {
 	'groups.upsert': GroupMetadata[]
 	'groups.update': Partial<GroupMetadata>[]
 	/** apply an action to participants in a group */
-	'group-participants.update': { id: string; author: string; participants: string[]; action: ParticipantAction }
+	'group-participants.update': {
+		id: string
+		author: string
+		participants: ParticipantInfo[]
+		action: ParticipantAction
+	}
 	'group.join-request': {
 		id: string
 		author: string
@@ -81,6 +110,11 @@ export type BaileysEventMap = {
 	'newsletter.view': { id: string; server_id: string; count: number }
 	'newsletter-participants.update': { id: string; author: string; user: string; new_role: string; action: string }
 	'newsletter-settings.update': { id: string; update: any }
+
+	/** Passkey pairing (shortcake) — account requires WebAuthn in browser, not QR */
+	'pair.passkey.request': PairPasskeyRequestEvent
+	'pair.passkey.confirmation': PairPasskeyConfirmationEvent
+	'pair.passkey.error': PairPasskeyErrorEvent
 }
 
 export type BufferedEventData = {

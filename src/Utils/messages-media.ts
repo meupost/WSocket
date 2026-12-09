@@ -10,7 +10,7 @@ import { join } from 'path'
 import { Readable, Transform } from 'stream'
 import { URL } from 'url'
 import { proto } from '../../WAProto'
-import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP } from '../Defaults'
+import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP, NEWSLETTER_MEDIA_PATH_MAP } from '../Defaults'
 import {
 	BaileysEventMap,
 	DownloadableMessage,
@@ -31,18 +31,35 @@ import { ILogger } from './logger'
 
 const getTmpFilesDirectory = () => tmpdir()
 
-const getImageProcessingLibrary = async () => {
-	const [jimp, sharp] = await Promise.all([import('jimp').catch(() => {}), import('sharp').catch(() => {})])
+type ImageProcessingLibrary = { sharp?: any; jimp?: any }
 
-	if (sharp) {
-		return { sharp }
+let imageLibPromise: Promise<ImageProcessingLibrary> | undefined
+
+const getImageProcessingLibrary = async (): Promise<ImageProcessingLibrary> => {
+	if (!imageLibPromise) {
+		// Resolve a lib de imagem UMA única vez (lazy), reutilizando o resultado
+		// entre envios. Evita re-importar sharp/jimp a cada mensagem (churn de
+		// memória e trabalho repetido do event loop).
+		imageLibPromise = (async () => {
+			const [jimp, sharp] = await Promise.all([import('jimp').catch(() => {}), import('sharp').catch(() => {})])
+
+			if (sharp) {
+				return { sharp }
+			}
+
+			if (jimp) {
+				return { jimp }
+			}
+
+			throw new Boom('No image processing library available')
+		})().catch(err => {
+			// Se falhar, reseta para tentar de novo no próximo envio
+			imageLibPromise = undefined
+			throw err
+		})
 	}
 
-	if (jimp) {
-		return { jimp }
-	}
-
-	throw new Boom('No image processing library available')
+	return imageLibPromise
 }
 
 export const hkdfInfoKey = (type: MediaType) => {
@@ -170,6 +187,102 @@ export const extractImageThumb = async (bufferOrFilePath: Readable | Buffer | st
 export const encodeBase64EncodedStringForUpload = (b64: string) =>
 	encodeURIComponent(b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/\=+$/, ''))
 
+/**
+ * Lê largura/altura do cabeçalho binário da imagem SEM sharp/jimp.
+ * Usado como fallback quando a lib de imagem falha ou não está disponível.
+ * Suporta JPEG, PNG, WebP e GIF.
+ */
+export function extractImageDimensions(buffer: Buffer): { width: number; height: number } | undefined {
+	try {
+		if (!buffer || buffer.length < 10) return undefined
+
+		// JPEG: procura marcadores SOF0/SOF1/SOF2 (0xFFC0-0xFFC3, exceto DHT/DAC)
+		if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+			let offset = 2
+			while (offset + 9 < buffer.length) {
+				if (buffer[offset] !== 0xff) {
+					offset++
+					continue
+				}
+				const marker = buffer[offset + 1]
+				// Marcadores SOF0..SOF15 (exceto DHT=C4, JPG=C8, DAC=CC)
+				if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+					const height = buffer.readUInt16BE(offset + 5)
+					const width = buffer.readUInt16BE(offset + 7)
+					return { width, height }
+				}
+				const segmentLength = buffer.readUInt16BE(offset + 2)
+				offset += 2 + segmentLength
+			}
+			return undefined
+		}
+
+		// PNG: assinatura 8 bytes + IHDR (width/height em big-endian a partir do byte 16)
+		if (
+			buffer[0] === 0x89 &&
+			buffer[1] === 0x50 &&
+			buffer[2] === 0x4e &&
+			buffer[3] === 0x47 &&
+			buffer[4] === 0x0d &&
+			buffer[5] === 0x0a &&
+			buffer[6] === 0x1a &&
+			buffer[7] === 0x0a
+		) {
+			if (buffer.length < 24) return undefined
+			const width = buffer.readUInt32BE(16)
+			const height = buffer.readUInt32BE(20)
+			return { width, height }
+		}
+
+		// WebP: RIFF....WEBP + chunk VP8 / VP8L / VP8X
+		if (buffer.subarray(0, 4).toString('latin1') === 'RIFF' && buffer.subarray(8, 12).toString('latin1') === 'WEBP') {
+			const chunk = buffer.subarray(12, 16).toString('latin1')
+			if (chunk === 'VP8X') {
+				if (buffer.length < 30) return undefined
+				// canvas width/height: 24 bits each, little-endian, +1
+				const width = 1 + (buffer[24] | (buffer[25] << 8) | (buffer[26] << 16))
+				const height = 1 + (buffer[27] | (buffer[28] << 8) | (buffer[29] << 16))
+				return { width, height }
+			}
+			if (chunk === 'VP8 ') {
+				if (buffer.length < 30) return undefined
+				// frame header: bytes 23-25 (3 bytes) -> 14 bits width, 14 bits height
+				const b0 = buffer[23]
+				const b1 = buffer[24]
+				const b2 = buffer[25]
+				const width = ((b1 & 0x3f) << 8) | b0
+				const height = ((b2 & 0x3f) << 8) | (b1 >> 6)
+				return { width, height }
+			}
+			if (chunk === 'VP8L') {
+				if (buffer.length < 25) return undefined
+				// 14 bits little-endian, +1
+				const b0 = buffer[21]
+				const b1 = buffer[22]
+				const b2 = buffer[23]
+				const b3 = buffer[24]
+				const width = 1 + (((b1 & 0x3f) << 8) | b0)
+				const height = 1 + (((b3 & 0xf) << 10) | (b2 << 2) | (b1 >> 6))
+				return { width, height }
+			}
+			return undefined
+		}
+
+		// GIF: GIF87a/GIF89a + width/height little-endian em 6-10
+		if (
+			buffer.subarray(0, 3).toString('latin1') === 'GIF' &&
+			(buffer.subarray(3, 6).toString('latin1') === '87a' || buffer.subarray(3, 6).toString('latin1') === '89a')
+		) {
+			const width = buffer.readUInt16LE(6)
+			const height = buffer.readUInt16LE(8)
+			return { width, height }
+		}
+
+		return undefined
+	} catch {
+		return undefined
+	}
+}
 export const generateProfilePicture = async (
 	mediaUpload: WAMediaUpload,
 	dimensions?: { width: number; height: number }
@@ -331,12 +444,28 @@ export async function generateThumbnail(
 	let thumbnail: string | undefined
 	let originalImageDimensions: { width: number; height: number } | undefined
 	if (mediaType === 'image') {
-		const { buffer, original } = await extractImageThumb(file)
-		thumbnail = buffer.toString('base64')
-		if (original.width && original.height) {
-			originalImageDimensions = {
-				width: original.width,
-				height: original.height
+		try {
+			const { buffer, original } = await extractImageThumb(file)
+			thumbnail = buffer.toString('base64')
+			if (original.width && original.height) {
+				originalImageDimensions = {
+					width: original.width,
+					height: original.height
+				}
+			}
+		} catch (err) {
+			// Fallback: não lança erro fatal. Lê dimensões do cabeçalho binário
+			// sem sharp/jimp, garantindo width/height mesmo sem a lib de imagem.
+			options.logger?.warn(
+				{ trace: (err as Error).stack },
+				'failed to generate image thumbnail, using header dimensions fallback'
+			)
+			const fileBuffer = await fs.readFile(file).catch(() => undefined)
+			if (fileBuffer) {
+				const dims = extractImageDimensions(fileBuffer)
+				if (dims) {
+					originalImageDimensions = dims
+				}
 			}
 		}
 	} else if (mediaType === 'video') {
@@ -388,7 +517,8 @@ export const encryptedStream = async (
 	let originalFilePath: string | undefined
 
 	if (saveOriginalFileIfRequired) {
-		originalFilePath = join(getTmpFilesDirectory(), mediaType + generateMessageIDV2() + '-original')
+		const originalSuffix = mediaType === 'audio' ? '-original.ogg' : '-original'
+		originalFilePath = join(getTmpFilesDirectory(), mediaType + generateMessageIDV2() + originalSuffix)
 		originalFileStream = createWriteStream(originalFilePath)
 	}
 
@@ -624,11 +754,18 @@ export const getWAUploadToServer = (
 	{ customUploadHosts, fetchAgent, logger, options }: SocketConfig,
 	refreshMediaConn: (force: boolean) => Promise<MediaConnInfo>
 ): WAMediaUploadFunction => {
-	return async (filePath, { mediaType, fileEncSha256B64, timeoutMs }) => {
+	return async (filePath, { mediaType, fileEncSha256B64, timeoutMs, newsletter }) => {
 		// send a query JSON to obtain the url & auth token to upload our media
 		let uploadInfo = await refreshMediaConn(false)
 
-		let urls: { mediaUrl: string; directPath: string } | undefined
+		let urls:
+			| {
+					mediaUrl?: string
+					directPath: string
+					thumbnailDirectPath?: string
+					thumbnailSha256?: Uint8Array
+			  }
+			| undefined
 		const hosts = [...customUploadHosts, ...uploadInfo.hosts]
 
 		fileEncSha256B64 = encodeBase64EncodedStringForUpload(fileEncSha256B64)
@@ -637,7 +774,8 @@ export const getWAUploadToServer = (
 			logger.debug(`uploading to "${hostname}"`)
 
 			const auth = encodeURIComponent(uploadInfo.auth) // the auth token
-			const url = `https://${hostname}${MEDIA_PATH_MAP[mediaType]}/${fileEncSha256B64}?auth=${auth}&token=${fileEncSha256B64}`
+			const mediaPath = newsletter ? NEWSLETTER_MEDIA_PATH_MAP[mediaType] : MEDIA_PATH_MAP[mediaType]
+			const url = `https://${hostname}${mediaPath}/${fileEncSha256B64}?auth=${auth}&token=${fileEncSha256B64}${newsletter ? '&server_thumb_gen=1' : ''}`
 			// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			let result: any
 			try {
@@ -660,7 +798,13 @@ export const getWAUploadToServer = (
 				if (result?.url || result?.directPath) {
 					urls = {
 						mediaUrl: result.url,
-						directPath: result.direct_path
+						directPath: result.direct_path,
+						...(newsletter && result.thumbnail_info
+							? {
+									thumbnailDirectPath: result.thumbnail_info.thumbnail_direct_path,
+									thumbnailSha256: result.thumbnail_info.thumbnail_sha256
+								}
+							: {})
 					}
 					break
 				} else {

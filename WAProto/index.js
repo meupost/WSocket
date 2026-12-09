@@ -32305,6 +32305,7 @@ $root.proto = (function() {
          * @property {proto.IMemberLabel|null} [memberLabel] ContextInfo memberLabel
          * @property {boolean|null} [isQuestion] ContextInfo isQuestion
          * @property {proto.ContextInfo.StatusSourceType|null} [statusSourceType] ContextInfo statusSourceType
+         * @property {boolean|null} [isGroupStatus] ContextInfo isGroupStatus
          */
 
         /**
@@ -32700,6 +32701,14 @@ $root.proto = (function() {
          */
         ContextInfo.prototype.statusSourceType = null;
 
+        /**
+         * ContextInfo isGroupStatus.
+         * @member {boolean|null|undefined} isGroupStatus
+         * @memberof proto.ContextInfo
+         * @instance
+         */
+        ContextInfo.prototype.isGroupStatus = null;
+
         // OneOf field names bound to virtual getters and setters
         var $oneOfFields;
 
@@ -32973,6 +32982,12 @@ $root.proto = (function() {
             set: $util.oneOfSetter($oneOfFields)
         });
 
+        // Virtual OneOf for proto3 optional field
+        Object.defineProperty(ContextInfo.prototype, "_isGroupStatus", {
+            get: $util.oneOfGetter($oneOfFields = ["isGroupStatus"]),
+            set: $util.oneOfSetter($oneOfFields)
+        });
+
         /**
          * Creates a new ContextInfo instance using the specified properties.
          * @function create
@@ -33093,6 +33108,8 @@ $root.proto = (function() {
                 writer.uint32(/* id 63, wireType 0 =*/504).bool(message.isQuestion);
             if (message.statusSourceType != null && Object.hasOwnProperty.call(message, "statusSourceType"))
                 writer.uint32(/* id 64, wireType 0 =*/512).int32(message.statusSourceType);
+            if (message.isGroupStatus != null && Object.hasOwnProperty.call(message, "isGroupStatus"))
+                writer.uint32(/* id 66, wireType 0 =*/528).bool(message.isGroupStatus);
             return writer;
         };
 
@@ -33317,6 +33334,10 @@ $root.proto = (function() {
                     }
                 case 64: {
                         message.statusSourceType = reader.int32();
+                        break;
+                    }
+                case 66: {
+                        message.isGroupStatus = reader.bool();
                         break;
                     }
                 default:
@@ -33663,6 +33684,11 @@ $root.proto = (function() {
                     break;
                 }
             }
+            if (message.isGroupStatus != null && message.hasOwnProperty("isGroupStatus")) {
+                properties._isGroupStatus = 1;
+                if (typeof message.isGroupStatus !== "boolean")
+                    return "isGroupStatus: boolean expected";
+            }
             return null;
         };
 
@@ -33925,6 +33951,8 @@ $root.proto = (function() {
                 message.statusSourceType = 5;
                 break;
             }
+            if (object.isGroupStatus != null)
+                message.isGroupStatus = Boolean(object.isGroupStatus);
             return message;
         };
 
@@ -34182,6 +34210,11 @@ $root.proto = (function() {
                 object.statusSourceType = options.enums === String ? $root.proto.ContextInfo.StatusSourceType[message.statusSourceType] === undefined ? message.statusSourceType : $root.proto.ContextInfo.StatusSourceType[message.statusSourceType] : message.statusSourceType;
                 if (options.oneofs)
                     object._statusSourceType = "statusSourceType";
+            }
+            if (message.isGroupStatus != null && message.hasOwnProperty("isGroupStatus")) {
+                object.isGroupStatus = message.isGroupStatus;
+                if (options.oneofs)
+                    object._isGroupStatus = "isGroupStatus";
             }
             return object;
         };
@@ -56491,6 +56524,7 @@ $root.proto = (function() {
          * @property {proto.Message.IFutureProofMessage|null} [botTaskMessage] Message botTaskMessage
          * @property {proto.Message.IFutureProofMessage|null} [questionMessage] Message questionMessage
          * @property {proto.Message.IMessageHistoryNotice|null} [messageHistoryNotice] Message messageHistoryNotice
+         * @property {proto.Message.IFutureProofMessage|null} [groupStatusMessageV2] Message groupStatusMessageV2
          */
 
         /**
@@ -57196,6 +57230,14 @@ $root.proto = (function() {
          */
         Message.prototype.messageHistoryNotice = null;
 
+        /**
+         * Message groupStatusMessageV2.
+         * @member {proto.Message.IFutureProofMessage|null|undefined} groupStatusMessageV2
+         * @memberof proto.Message
+         * @instance
+         */
+        Message.prototype.groupStatusMessageV2 = null;
+
         // OneOf field names bound to virtual getters and setters
         var $oneOfFields;
 
@@ -57715,6 +57757,12 @@ $root.proto = (function() {
             set: $util.oneOfSetter($oneOfFields)
         });
 
+        // Virtual OneOf for proto3 optional field
+        Object.defineProperty(Message.prototype, "_groupStatusMessageV2", {
+            get: $util.oneOfGetter($oneOfFields = ["groupStatusMessageV2"]),
+            set: $util.oneOfSetter($oneOfFields)
+        });
+
         /**
          * Creates a new Message instance using the specified properties.
          * @function create
@@ -57911,6 +57959,8 @@ $root.proto = (function() {
                 $root.proto.Message.FutureProofMessage.encode(message.questionMessage, writer.uint32(/* id 101, wireType 2 =*/810).fork()).ldelim();
             if (message.messageHistoryNotice != null && Object.hasOwnProperty.call(message, "messageHistoryNotice"))
                 $root.proto.Message.MessageHistoryNotice.encode(message.messageHistoryNotice, writer.uint32(/* id 102, wireType 2 =*/818).fork()).ldelim();
+            if (message.groupStatusMessageV2 != null && Object.hasOwnProperty.call(message, "groupStatusMessageV2"))
+                $root.proto.Message.FutureProofMessage.encode(message.groupStatusMessageV2, writer.uint32(/* id 103, wireType 2 =*/826).fork()).ldelim();
             return writer;
         };
 
@@ -58287,6 +58337,10 @@ $root.proto = (function() {
                     }
                 case 102: {
                         message.messageHistoryNotice = $root.proto.Message.MessageHistoryNotice.decode(reader, reader.uint32());
+                        break;
+                    }
+                case 103: {
+                        message.groupStatusMessageV2 = $root.proto.Message.FutureProofMessage.decode(reader, reader.uint32());
                         break;
                     }
                 default:
@@ -59010,6 +59064,14 @@ $root.proto = (function() {
                         return "messageHistoryNotice." + error;
                 }
             }
+            if (message.groupStatusMessageV2 != null && message.hasOwnProperty("groupStatusMessageV2")) {
+                properties._groupStatusMessageV2 = 1;
+                {
+                    var error = $root.proto.Message.FutureProofMessage.verify(message.groupStatusMessageV2);
+                    if (error)
+                        return "groupStatusMessageV2." + error;
+                }
+            }
             return null;
         };
 
@@ -59451,6 +59513,11 @@ $root.proto = (function() {
                 if (typeof object.messageHistoryNotice !== "object")
                     throw TypeError(".proto.Message.messageHistoryNotice: object expected");
                 message.messageHistoryNotice = $root.proto.Message.MessageHistoryNotice.fromObject(object.messageHistoryNotice);
+            }
+            if (object.groupStatusMessageV2 != null) {
+                if (typeof object.groupStatusMessageV2 !== "object")
+                    throw TypeError(".proto.Message.groupStatusMessageV2: object expected");
+                message.groupStatusMessageV2 = $root.proto.Message.FutureProofMessage.fromObject(object.groupStatusMessageV2);
             }
             return message;
         };
@@ -59897,6 +59964,11 @@ $root.proto = (function() {
                 object.messageHistoryNotice = $root.proto.Message.MessageHistoryNotice.toObject(message.messageHistoryNotice, options);
                 if (options.oneofs)
                     object._messageHistoryNotice = "messageHistoryNotice";
+            }
+            if (message.groupStatusMessageV2 != null && message.hasOwnProperty("groupStatusMessageV2")) {
+                object.groupStatusMessageV2 = $root.proto.Message.FutureProofMessage.toObject(message.groupStatusMessageV2, options);
+                if (options.oneofs)
+                    object._groupStatusMessageV2 = "groupStatusMessageV2";
             }
             return object;
         };

@@ -5,6 +5,7 @@ export type WACallEvent = {
 	from: string
 	isGroup?: boolean
 	groupJid?: string
+	callerPn?: string
 	id: string
 	date: Date
 	isVideo?: boolean

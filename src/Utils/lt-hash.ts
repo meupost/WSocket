@@ -15,7 +15,7 @@ class d {
 		this.salt = e
 	}
 	add(e, t) {
-		var r = this
+		const r = this
 		for (const item of t) {
 			e = r._addSingle(e, item)
 		}
@@ -23,7 +23,7 @@ class d {
 		return e
 	}
 	subtract(e, t) {
-		var r = this
+		const r = this
 		for (const item of t) {
 			e = r._subtractSingle(e, item)
 		}
@@ -31,16 +31,16 @@ class d {
 		return e
 	}
 	subtractThenAdd(e, t, r) {
-		var n = this
+		const n = this
 		return n.add(n.subtract(e, r), t)
 	}
 	async _addSingle(e, t) {
-		var r = this
+		const r = this
 		const n = new Uint8Array(await hkdf(Buffer.from(t), o, { info: r.salt })).buffer
 		return r.performPointwiseWithOverflow(await e, n, (e, t) => e + t)
 	}
 	async _subtractSingle(e, t) {
-		var r = this
+		const r = this
 
 		const n = new Uint8Array(await hkdf(Buffer.from(t), o, { info: r.salt })).buffer
 		return r.performPointwiseWithOverflow(await e, n, (e, t) => e - t)

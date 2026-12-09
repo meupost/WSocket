@@ -132,4 +132,23 @@ export type SocketConfig = {
 	cachedGroupMetadata: (jid: string) => Promise<GroupMetadata | undefined>
 
 	makeSignalRepository: (auth: SignalAuthState) => SignalRepository
+
+	cacheControl?: boolean | undefined
+
+	/**
+	 * Optional observer of each message stanza that `relayMessage` hands to `sendNode`, after the stanza is fully
+	 * built. Receives only the message id, the attempt number for that id on this socket and whether the stanza
+	 * carries a non-empty `tctoken` child — never the stanza, recipient, content, keys or token bytes. Runs after the
+	 * send starts and cannot delay it; throws and rejections are swallowed.
+	 */
+	onMessageStanza?: (info: MessageStanzaInfo) => void | Promise<void>
+}
+
+export type MessageStanzaInfo = {
+	/** message id (`attrs.id` of the stanza) */
+	id: string
+	/** 1 for the first stanza with this id on this socket, 2 for the next (resend/retry), ... */
+	attempt: number
+	/** the stanza handed to sendNode has a direct `tctoken` child with non-empty bytes */
+	tctoken: boolean
 }

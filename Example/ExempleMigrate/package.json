@@ -1,0 +1,30 @@
+{
+  "name": "exemple-migrate",
+  "version": "1.0.0",
+  "description": "Exemplo mínimo: conexão WhatsApp (Hineken/Baileys) + migração wa-web via extensão",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "dev": "ts-node src/server.ts",
+    "postinstall": "node -e \"try{require('child_process').execSync('npm rebuild sqlite3 --prefix ../Hineken',{stdio:'inherit'})}catch(e){}\""
+  },
+  "dependencies": {
+    "@hapi/boom": "^10.0.1",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "Hineken": "file:../Hineken",
+    "node-cache": "^5.1.2",
+    "pino": "^9.5.0",
+    "wa-store-migrate": "^0.1.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.10.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -21,6 +21,8 @@ export type BrowsersMap = {
 	macOS(browser: string): [string, string, string]
 	baileys(browser: string): [string, string, string]
 	windows(browser: string): [string, string, string]
+	iOS(osVersion?: string): [string, string, string]
+	android(apiLevel?: string): [string, string, string]
 	appropriate(browser: string): [string, string, string]
 }
 

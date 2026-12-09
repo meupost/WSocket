@@ -14,12 +14,23 @@ import {
 	jidDecode,
 	jidNormalizedUser
 } from '../WABinary'
+import { isKeyStoreError } from './auth-utils'
 import { unpadRandomMax16 } from './generics'
 import { ILogger } from './logger'
 import caches from './cache-utils'
 
 export const NO_MESSAGE_FOUND_ERROR_TEXT = 'Message absent from node'
 export const MISSING_KEYS_ERROR_TEXT = 'Key used already or never filled'
+export const ACCOUNT_RESTRICTED_TEXT = 'Your account has been restricted'
+
+// Only failures reported by the pairwise Signal decrypt call qualify. Parsing,
+// group sender keys and explicit counter/identity errors must not rotate a session.
+// libsignal can collapse other causes into its generic no-matching-sessions error.
+const isRepairableSessionError = (error: unknown): boolean => {
+	if (isKeyStoreError(error) || !(error instanceof Error)) return false
+	if (error.name === 'MessageCounterError' || error.name === 'UntrustedIdentityKeyError') return false
+	return /^(Bad MAC|Invalid PreKey ID|No session record|No sessions available|No matching sessions found for message)$/.test(error.message)
+}
 
 export const NACK_REASONS = {
 	ParsingError: 487,
@@ -36,6 +47,7 @@ export const NACK_REASONS = {
 	UnsupportedLIDGroup: 551,
 	DBOperationFailed: 552
 }
+
 export const SERVER_ERROR_CODES = {
 	/** Group addressing mode is stale — re-query group metadata */
 	StaleGroupAddressingMode: '421',
@@ -76,70 +88,61 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 	const recipient: string | undefined = stanza.attrs.recipient
 	const sender_pn: string | undefined = stanza?.attrs?.sender_pn
 	const peer_recipient_pn: string | undefined = stanza?.attrs?.peer_recipient_pn
-	const peer_recipient_lid :string | undefined = stanza?.attrs?.peer_recipient_lid
-	const fromMe = (isLidUser(from) || isLidUser(participant) ? isMeLid : isMe)(stanza.attrs.participant || stanza.attrs.from);
+	const peer_recipient_lid: string | undefined = stanza?.attrs?.peer_recipient_lid
+	const fromMe = (isLidUser(from) || isLidUser(participant) ? isMeLid : isMe)(
+		stanza.attrs.participant || stanza.attrs.from
+	)
 
-		if (isJidUser(from) || isLidUser(from)) {
+	if (isJidUser(from) || isLidUser(from)) {
 		if (recipient && !isJidMetaIa(recipient)) {
 			if (!isMe(from) && !isMeLid(from)) {
-			throw new Boom('recipient present, but msg not from me', { data: stanza });
+				throw new Boom('recipient present, but msg not from me', { data: stanza })
 			}
-			chatId = recipient;
+			chatId = recipient
 		} else {
-			chatId = from || sender_lid;
+			chatId = from || sender_lid
 		}
 
-		msgType = 'chat';
+		msgType = 'chat'
 
-		const deviceOrigem = jidDecode(from)?.device;
+		const deviceOrigem = jidDecode(from)?.device
 
 		if (fromMe) {
-			const userDestino = jidDecode(jidNormalizedUser(meLid))?.user;
-			author = deviceOrigem
-			? `${userDestino}:${deviceOrigem}@lid`
-			: `${userDestino}@lid`;			
+			const userDestino = jidDecode(jidNormalizedUser(meLid))?.user
+			author = deviceOrigem ? `${userDestino}:${deviceOrigem}@lid` : `${userDestino}@lid`
 		} else {
 			if (!sender_lid) {
-			author = from;
+				author = from
 			} else {
-			const userDestino = jidDecode(sender_lid)?.user;
-			author = deviceOrigem
-				? `${userDestino}:${deviceOrigem}@lid`
-				: `${userDestino}@lid`;
+				const userDestino = jidDecode(sender_lid)?.user
+				author = deviceOrigem ? `${userDestino}:${deviceOrigem}@lid` : `${userDestino}@lid`
 			}
 		}
-		if(sender_lid && sender_pn ){
-		const verify = caches.lidCache.get(jidNormalizedUser(sender_pn));
-		 if(!verify)
-		 {
-			caches.lidCache.set(jidNormalizedUser(sender_pn), jidNormalizedUser(sender_lid))
-		 }
+		if (sender_lid && sender_pn) {
+			const verify = caches.lidCache.get(jidNormalizedUser(sender_pn))
+			if (!verify) {
+				caches.lidCache.set(jidNormalizedUser(sender_pn), jidNormalizedUser(sender_lid))
+			}
 		}
-	}
- else if (isJidGroup(from)) {
+	} else if (isJidGroup(from)) {
 		if (!participant) {
 			throw new Boom('No participant in group message')
 		}
 
 		msgType = 'group'
 		chatId = from || sender_lid
-		const deviceOrigem = jidDecode(participant)?.device;
+		const deviceOrigem = jidDecode(participant)?.device
 		if (fromMe) {
-			const userDestino = jidDecode(jidNormalizedUser(meLid))?.user;
-			author = deviceOrigem
-			? `${userDestino}:${deviceOrigem}@lid`
-			: `${userDestino}@lid`;
+			const userDestino = jidDecode(jidNormalizedUser(meLid))?.user
+			author = deviceOrigem ? `${userDestino}:${deviceOrigem}@lid` : `${userDestino}@lid`
 		} else {
 			if (!participant_lid) {
-			author = participant;
+				author = participant
 			} else {
-			const userDestino = jidDecode(participant_lid)?.user;
-			author = deviceOrigem
-				? `${userDestino}:${deviceOrigem}@lid`
-				: `${userDestino}@lid`;
+				const userDestino = jidDecode(participant_lid)?.user
+				author = deviceOrigem ? `${userDestino}:${deviceOrigem}@lid` : `${userDestino}@lid`
 			}
 		}
-
 	} else if (isJidBroadcast(from)) {
 		if (!participant && participant_lid) {
 			throw new Boom('No participant in group message')
@@ -153,8 +156,7 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		}
 
 		chatId = from
-		author = participant_lid || participant	 		
-	
+		author = participant_lid || participant
 	} else if (isJidNewsletter(from)) {
 		msgType = 'newsletter'
 		chatId = from
@@ -163,7 +165,6 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		throw new Boom('Unknown message type', { data: stanza })
 	}
 
-	
 	const pushname = stanza?.attrs?.notify
 
 	const key: WAMessageKey = {
@@ -176,8 +177,8 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		...(participant_lid && { participant_lid }),
 		...(sender_pn && { sender_pn }),
 		...(peer_recipient_pn && { peer_recipient_pn }),
-		...(peer_recipient_lid && { peer_recipient_lid }),
-	};
+		...(peer_recipient_lid && { peer_recipient_lid })
+	}
 
 	const fullMessage: proto.IWebMessageInfo = {
 		key,
@@ -205,10 +206,12 @@ export const decryptMessageNode = (
 	logger: ILogger
 ) => {
 	const { fullMessage, author, sender } = decodeMessageNode(stanza, meId, meLid)
+	const sessionRepairPeers: string[] = []
 	return {
 		fullMessage,
 		category: stanza.attrs.category,
 		author,
+		sessionRepairPeers,
 		async decrypt() {
 			let decryptables = 0
 			if (Array.isArray(stanza.content)) {
@@ -244,11 +247,18 @@ export const decryptMessageNode = (
 							case 'pkmsg':
 							case 'msg':
 								const user = isJidUser(sender) ? sender : author
-								msgBuffer = await repository.decryptMessage({
-									jid: user,
-									type: e2eType,
-									ciphertext: content
-								})
+								try {
+									msgBuffer = await repository.decryptMessage({
+										jid: user,
+										type: e2eType,
+										ciphertext: content
+									})
+								} catch (error) {
+									if (isRepairableSessionError(error) && !sessionRepairPeers.includes(user)) {
+										sessionRepairPeers.push(user)
+									}
+									throw error
+								}
 								break
 							case 'plaintext':
 								msgBuffer = content
@@ -257,18 +267,50 @@ export const decryptMessageNode = (
 								throw new Error(`Unknown e2e type: ${e2eType}`)
 						}
 
-						let msg: proto.IMessage = proto.Message.decode(
+						const decoded: proto.IMessage = proto.Message.decode(
 							e2eType !== 'plaintext' ? unpadRandomMax16(msgBuffer) : msgBuffer
 						)
-						msg = msg.deviceSentMessage?.message || msg
+
+						const innerFromDeviceSent = decoded.deviceSentMessage?.message
+						const msg: proto.IMessage = innerFromDeviceSent || decoded
+
+						// Preserve outer MessageContextInfo (messageSecret, deviceListMetadata, ...)
+						// when unwrapping `deviceSentMessage`. The Android/iOS client places this
+						// metadata at the OUTER level of the envelope, alongside `deviceSentMessage`,
+						// not inside `DeviceSentMessage.message`. Replacing `msg` with the inner one
+						// without merging would silently drop `messageSecret`, breaking later
+						// decryption of editedMessage, pollUpdate, encReaction, secretEncryptedMessage.
+						if (innerFromDeviceSent && decoded.messageContextInfo) {
+							msg.messageContextInfo = {
+								...decoded.messageContextInfo,
+								...(msg.messageContextInfo || {})
+							}
+						}
+
+						logger.debug(
+							{
+								key: fullMessage.key,
+								e2eType,
+								hasDeviceSent: !!decoded.deviceSentMessage,
+								outerHasSecret: !!decoded.messageContextInfo?.messageSecret,
+								innerHasSecret: !!innerFromDeviceSent?.messageContextInfo?.messageSecret,
+								finalHasSecret: !!msg.messageContextInfo?.messageSecret
+							},
+							'messageSecret unwrap trace'
+						)
+
 						if (msg.senderKeyDistributionMessage) {
-							//eslint-disable-next-line max-depth
 							try {
 								await repository.processSenderKeyDistributionMessage({
 									authorJid: author,
 									item: msg.senderKeyDistributionMessage
 								})
 							} catch (err) {
+								// falha do store de chaves não é falha de decriptação: sobe para a mensagem ser reprocessada
+								if (isKeyStoreError(err)) {
+									throw err
+								}
+
 								logger.error({ key: fullMessage.key, err }, 'failed to decrypt message')
 							}
 						}
@@ -279,6 +321,13 @@ export const decryptMessageNode = (
 							fullMessage.message = msg
 						}
 					} catch (err) {
+						// TCTOKEN-PERSIST-1 (WorkZap): o store de chaves falhou (ler ou gravar a sessão). Não é "mensagem não
+						// decriptada" — marcar CIPHERTEXT levaria a ack + pedido de reenvio com a sessão nova perdida. Sobe
+						// para quem processa a mensagem não confirmar o recebimento e tentar de novo.
+						if (isKeyStoreError(err)) {
+							throw err
+						}
+
 						logger.error({ key: fullMessage.key, err }, 'failed to decrypt message')
 						fullMessage.messageStubType = proto.WebMessageInfo.StubType.CIPHERTEXT
 						fullMessage.messageStubParameters = [err.message]

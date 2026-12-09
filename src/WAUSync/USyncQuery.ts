@@ -45,7 +45,7 @@ export class USyncQuery {
 		return this
 	}
 
-	parseUSyncQueryResult(result: BinaryNode): USyncQueryResult | undefined {
+	parseUSyncQueryResult(result: BinaryNode, ignoreErrors?: boolean): USyncQueryResult | undefined {
 		if (result.attrs.type !== 'result') {
 			return
 		}
@@ -77,6 +77,9 @@ export class USyncQuery {
 							node.content
 								.map(content => {
 									const protocol = content.tag
+									if (ignoreErrors && Array.isArray(content.content) && content.content[0]?.tag === 'error') {
+										return [protocol, null]
+									}
 									const parser = protocolMap[protocol]
 									if (parser) {
 										return [protocol, parser(content)]

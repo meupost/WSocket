@@ -2,6 +2,7 @@ import { AxiosRequestConfig } from 'axios'
 import { proto } from '../../WAProto'
 import {
 	AuthenticationCreds,
+	AuthenticationState,
 	BaileysEventEmitter,
 	CacheStore,
 	Chat,
@@ -10,6 +11,7 @@ import {
 	RequestJoinAction,
 	RequestJoinMethod,
 	SignalKeyStoreWithTransaction,
+	WAMessageKey,
 	WAMessageStubType
 } from '../Types'
 import { getContentType, normalizeMessageContent } from '../Utils/messages'
@@ -18,6 +20,7 @@ import { aesDecryptGCM, hmacSign } from './crypto'
 import { toNumber } from './generics'
 import { downloadAndProcessHistorySyncNotification } from './history'
 import { ILogger } from './logger'
+import caches from './cache-utils'
 
 type ProcessMessageContext = {
 	shouldProcessHistoryMsg: boolean
@@ -27,6 +30,7 @@ type ProcessMessageContext = {
 	ev: BaileysEventEmitter
 	logger?: ILogger
 	options: AxiosRequestConfig<{}>
+	getMessage: (key: proto.IMessageKey) => Promise<proto.IMessage | undefined>
 }
 
 const REAL_MSG_STUB_TYPES = new Set([
@@ -83,7 +87,8 @@ export const isRealMessage = (message: proto.IWebMessageInfo, meId: string) => {
 		hasSomeContent &&
 		!normalizedContent?.protocolMessage &&
 		!normalizedContent?.reactionMessage &&
-		!normalizedContent?.pollUpdateMessage
+		!normalizedContent?.pollUpdateMessage &&
+		!normalizedContent?.secretEncryptedMessage
 	)
 }
 
@@ -143,9 +148,80 @@ export function decryptPollVote(
 	}
 }
 
+const normalizeSecretBytes = (secret: Uint8Array | string | undefined | null): Uint8Array | undefined => {
+	if (!secret) {
+		return undefined
+	}
+
+	if (typeof secret === 'string') {
+		return new Uint8Array(Buffer.from(secret, 'base64'))
+	}
+
+	if (Buffer.isBuffer(secret)) {
+		return new Uint8Array(secret)
+	}
+
+	return secret
+}
+
+type SecretEditContext = {
+	/** messageSecret from the ORIGINAL message's messageContextInfo */
+	messageSecret: Uint8Array
+	/** ID of the original message being edited */
+	originalMsgId: string
+	/** chat JID used in the HKDF info (prefer LID over PN) */
+	chatJid: string
+}
+
+/**
+ * Decrypt a secretEncryptedMessage (MESSAGE_EDIT / EVENT_EDIT).
+ *
+ * HKDF info = originalMsgId + chatJid + chatJid + "Message Edit" + 0x01
+ * (chatJid appears twice — WhatsApp protocol quirk).
+ *
+ * @returns decoded proto.Message containing protocolMessage.MESSAGE_EDIT
+ */
+export function decryptSecretEncryptedEdit(
+	{ encPayload, encIv }: proto.Message.ISecretEncryptedMessage,
+	{ messageSecret, originalMsgId, chatJid }: SecretEditContext
+): proto.IMessage {
+	const secretBytes = normalizeSecretBytes(messageSecret)
+	if (!secretBytes) {
+		throw new Error('invalid messageSecret for secretEncryptedMessage decryption')
+	}
+
+	const info = Buffer.concat([
+		Buffer.from(originalMsgId),
+		Buffer.from(chatJid),
+		Buffer.from(chatJid),
+		Buffer.from('Message Edit'),
+		new Uint8Array([1])
+	])
+
+	// PRK = HMAC(key=zeros32, data=messageSecret)
+	const prk = hmacSign(secretBytes, new Uint8Array(32), 'sha256')
+	// key = HMAC(key=PRK, data=info)
+	const key = hmacSign(info, prk, 'sha256')
+
+	// AES-256-GCM, auth tag is the last 16 bytes of encPayload, no AAD
+	const plaintext = aesDecryptGCM(encPayload!, key, encIv!, new Uint8Array(0))
+	return proto.Message.decode(plaintext)
+}
+
 const processMessage = async (
 	message: proto.IWebMessageInfo,
-	{ shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }: ProcessMessageContext
+	{
+		shouldProcessHistoryMsg,
+		placeholderResendCache,
+		ev,
+		creds,
+		keyStore,
+		logger,
+		options,
+		getMessage
+	}: ProcessMessageContext,
+	cacheControl: boolean | undefined,
+	authstate: AuthenticationState
 ) => {
 	const meId = creds.me!.id
 	const { accountSettings } = creds
@@ -199,7 +275,7 @@ const processMessage = async (
 						})
 					}
 
-					const data = await downloadAndProcessHistorySyncNotification(histNotification, options)
+					const data = await downloadAndProcessHistorySyncNotification(histNotification, options, authstate)
 
 					ev.emit('messaging-history.set', {
 						...data,
@@ -258,7 +334,7 @@ const processMessage = async (
 					const { peerDataOperationResult } = response
 					for (const result of peerDataOperationResult!) {
 						const { placeholderMessageResendResponse: retryResponse } = result
-						//eslint-disable-next-line max-depth
+
 						if (retryResponse) {
 							const webMessageInfo = proto.WebMessageInfo.decode(retryResponse.webMessageInfoBytes!)
 							// wait till another upsert event is available, don't want it to be part of the PDO response message
@@ -292,6 +368,61 @@ const processMessage = async (
 				])
 				break
 		}
+	} else if (content?.secretEncryptedMessage) {
+		const secretEnc = content.secretEncryptedMessage
+		const targetKey = secretEnc.targetMessageKey
+		const isMessageEdit = secretEnc.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+
+		if (isMessageEdit && targetKey?.id) {
+			try {
+				const msgKey = message.key as WAMessageKey
+				let chatJid: string = jidNormalizedUser(msgKey.sender_lid || msgKey.participant_lid || msgKey.remoteJid!)
+				if (msgKey.fromMe) {
+					chatJid = jidNormalizedUser(authstate.creds.me?.lid || authstate.creds.me?.jid)
+				}
+
+				// prefer the messageSecret that comes with the edit itself,
+				// fallback to the ORIGINAL message's messageContextInfo.messageSecret
+				let messageSecret = content.messageContextInfo?.messageSecret
+				if (!messageSecret) {
+					const originalMsg = await getMessage(targetKey)
+					messageSecret = originalMsg?.messageContextInfo?.messageSecret
+					logger?.debug(
+						{ targetKey, hasFallbackSecret: !!messageSecret },
+						'secretEncryptedMessage: messageSecret missing on edit, tried original message fallback'
+					)
+				}
+
+				if (messageSecret) {
+					const decrypted = decryptSecretEncryptedEdit(secretEnc, {
+						messageSecret,
+						originalMsgId: targetKey.id,
+						chatJid
+					})
+
+					const protocolEdit = decrypted.protocolMessage
+					if (protocolEdit?.editedMessage) {
+						ev.emit('messages.update', [
+							{
+								key: { ...message.key, id: targetKey.id },
+								update: {
+									message: {
+										editedMessage: {
+											message: protocolEdit.editedMessage
+										}
+									},
+									messageTimestamp: protocolEdit.timestampMs
+										? Math.floor(toNumber(protocolEdit.timestampMs) / 1000)
+										: message.messageTimestamp
+								}
+							}
+						])
+					}
+				}
+			} catch (err) {
+				logger?.warn({ err, targetKey }, 'failed to decrypt secretEncryptedMessage edit')
+			}
+		}
 	} else if (content?.reactionMessage) {
 		const reaction: proto.IReaction = {
 			...content.reactionMessage,
@@ -306,7 +437,12 @@ const processMessage = async (
 	} else if (message.messageStubType) {
 		const jid = message.key?.remoteJid!
 		//let actor = whatsappID (message.participant)
-		let participants: string[]
+		let participants: {
+			jid: string
+			phone_number?: string
+			username?: string
+		}[]
+
 		const emitParticipantsUpdate = (action: ParticipantAction) =>
 			ev.emit('group-participants.update', { id: jid, author: message.participant!, participants, action })
 		const emitGroupUpdate = (update: Partial<GroupMetadata>) => {
@@ -317,77 +453,202 @@ const processMessage = async (
 			ev.emit('group.join-request', { id: jid, author: message.participant!, participant, action, method: method! })
 		}
 
-		const participantsIncludesMe = () => participants.find(jid => areJidsSameUser(meId, jid))
+		const participantsIncludesMe = () => participants.find(jid => areJidsSameUser(meId, participants[0].jid))
+		const participantsinfo = message.participantInfo
 
 		switch (message.messageStubType) {
 			case WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER:
-				participants = message.messageStubParameters || []
+				participants = message.participantInfo || []
 				emitParticipantsUpdate('modify')
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_LEAVE:
 			case WAMessageStubType.GROUP_PARTICIPANT_REMOVE:
-				participants = message.messageStubParameters || []
+				participants = message.participantInfo || []
 				emitParticipantsUpdate('remove')
 				// mark the chat read only if you left the group
 				if (participantsIncludesMe()) {
 					chat.readOnly = true
 				}
+				if (cacheControl) {
+					const metadata = caches.groupMetaCache.get(jid) as GroupMetadata
 
+					if (metadata) {
+						for (const participant of participants) {
+							const index = metadata.participants.findIndex(p => p.lid === participant.jid)
+
+							if (index !== -1) {
+								metadata.participants.splice(index, 1)
+							}
+						}
+
+						metadata.size = metadata.participants.length
+						caches.groupMetaCache.set(jid, metadata)
+					}
+				}
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_ADD:
 			case WAMessageStubType.GROUP_PARTICIPANT_INVITE:
 			case WAMessageStubType.GROUP_PARTICIPANT_ADD_REQUEST_JOIN:
-				participants = message.messageStubParameters || []
+				participants = message.participantInfo || []
+
 				if (participantsIncludesMe()) {
 					chat.readOnly = false
 				}
-
 				emitParticipantsUpdate('add')
+
+				if (cacheControl) {
+					const metadata = caches.groupMetaCache.get(jid) as GroupMetadata
+					if (metadata) {
+						for (const participant of participants) {
+							const exists = metadata.participants.some(p => p.lid === participant.jid || p.id === participant.jid)
+
+							if (!exists) {
+								metadata.participants.push({
+									id: participant.jid,
+									lid: participant.jid,
+									jid: participant.phone_number
+								})
+							}
+						}
+
+						metadata.size = metadata.participants.length
+						caches.groupMetaCache.set(jid, metadata)
+					}
+				}
+
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_DEMOTE:
-				participants = message.messageStubParameters || []
+				participants = message.participantInfo || []
 				emitParticipantsUpdate('demote')
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
 			case WAMessageStubType.GROUP_PARTICIPANT_PROMOTE:
-				participants = message.messageStubParameters || []
+				participants = message.participantInfo || []
 				emitParticipantsUpdate('promote')
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_CHANGE_ANNOUNCE:
+			case WAMessageStubType.GROUP_CHANGE_ANNOUNCE: {
 				const announceValue = message.messageStubParameters?.[0]
-				emitGroupUpdate({ announce: announceValue === 'true' || announceValue === 'on' })
+				const isAnnounce = announceValue === 'true' || announceValue === 'on'
+				emitGroupUpdate({ announce: isAnnounce })
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_CHANGE_RESTRICT:
+			}
+
+			case WAMessageStubType.GROUP_CHANGE_RESTRICT: {
 				const restrictValue = message.messageStubParameters?.[0]
-				emitGroupUpdate({ restrict: restrictValue === 'true' || restrictValue === 'on' })
+				const isRestrict = restrictValue === 'true' || restrictValue === 'on'
+
+				emitGroupUpdate({ restrict: isRestrict })
+
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_CHANGE_SUBJECT:
+			}
+
+			case WAMessageStubType.GROUP_CHANGE_SUBJECT: {
 				const name = message.messageStubParameters?.[0]
 				chat.name = name
+
 				emitGroupUpdate({ subject: name })
+
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_CHANGE_DESCRIPTION:
+			}
+
+			case WAMessageStubType.GROUP_CHANGE_DESCRIPTION: {
 				const description = message.messageStubParameters?.[0]
 				chat.description = description
+
 				emitGroupUpdate({ desc: description })
+
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_CHANGE_INVITE_LINK:
+			}
+
+			case WAMessageStubType.GROUP_CHANGE_INVITE_LINK: {
 				const code = message.messageStubParameters?.[0]
+
 				emitGroupUpdate({ inviteCode: code })
+
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_MEMBER_ADD_MODE:
-				const memberAddValue = message.messageStubParameters?.[0]
-				emitGroupUpdate({ memberAddMode: memberAddValue === 'all_member_add' })
+			}
+
+			case WAMessageStubType.GROUP_MEMBER_ADD_MODE: {
+				const mode = message.messageStubParameters?.[0]
+				const isMemberAdd = mode === 'all_member_add'
+
+				emitGroupUpdate({ memberAddMode: isMemberAdd })
+
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_MODE:
+			}
+
+			case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_MODE: {
 				const approvalMode = message.messageStubParameters?.[0]
-				emitGroupUpdate({ joinApprovalMode: approvalMode === 'on' })
+				const isJoinApproval = approvalMode === 'on'
+
+				emitGroupUpdate({ joinApprovalMode: isJoinApproval })
+
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
-			case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD:
+			}
+
+			case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: {
 				const participant = message.messageStubParameters?.[0] as string
 				const action = message.messageStubParameters?.[1] as RequestJoinAction
 				const method = message.messageStubParameters?.[2] as RequestJoinMethod
 				emitGroupRequestJoin(participant, action, method)
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
 				break
+			}
+			case WAMessageStubType.GROUP_DEACTIVATED: {
+				const suspendAction = message.messageStubParameters?.[0]
+				if (suspendAction === 'suspended') {
+					emitGroupUpdate({ suspended: true })
+					if (cacheControl) {
+						caches.groupMetaCache.del(jid)
+					}
+				} else if (suspendAction === 'unsuspended') {
+					emitGroupUpdate({ suspended: false })
+					if (cacheControl) {
+						caches.groupMetaCache.del(jid)
+					}
+				}
+				break
+			}
+
+			case WAMessageStubType.GROUP_DELETE: {
+				const reason = message.messageStubParameters?.[0]
+				emitGroupUpdate({ deleted: true, deleteReason: reason })
+				if (cacheControl) {
+					caches.groupMetaCache.del(jid)
+				}
+				break
+			}
 		}
 	} /*  else if(content?.pollUpdateMessage) {
 		const creationMsgKey = content.pollUpdateMessage.pollCreationMessageKey!

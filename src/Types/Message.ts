@@ -57,6 +57,8 @@ export type MessageReceiptType =
 export type MediaConnInfo = {
 	auth: string
 	ttl: number
+	/** `auth_ttl` da resposta (o auth vale mais tempo que a rota). Opcional. */
+	authTTL?: number
 	hosts: { hostname: string; maxContentLengthBytes: number }[]
 	fetchDate: Date
 }
@@ -117,6 +119,11 @@ export type AnyMediaMessageContent = (
 			jpegThumbnail?: string
 	  } & Mentionable &
 			Contextable &
+			Buttonable &
+			Templatable &
+			Interactiveable &
+			Shopable &
+			Cardsable &
 			WithDimensions)
 	| ({
 			video: WAMediaUpload
@@ -127,6 +134,11 @@ export type AnyMediaMessageContent = (
 			ptv?: boolean
 	  } & Mentionable &
 			Contextable &
+			Buttonable &
+			Templatable &
+			Interactiveable &
+			Shopable &
+			Cardsable &
 			WithDimensions)
 	| {
 			audio: WAMediaUpload
@@ -134,6 +146,8 @@ export type AnyMediaMessageContent = (
 			ptt?: boolean
 			/** optionally tell the duration of the audio */
 			seconds?: number
+			/** optionally provide a precomputed waveform for voice notes */
+			waveform?: Uint8Array
 	  }
 	| ({
 			sticker: WAMediaUpload
@@ -144,13 +158,114 @@ export type AnyMediaMessageContent = (
 			mimetype: string
 			fileName?: string
 			caption?: string
-	  } & Contextable)
+	  } & Contextable &
+			Buttonable &
+			Templatable &
+			Interactiveable &
+			Shopable &
+			Cardsable)
 ) & { mimetype?: string } & Editable
 
 export type ButtonReplyInfo = {
 	displayText: string
 	id: string
 	index: number
+}
+
+export type CallCreationInfo = {
+	time?: number
+	title?: string
+	type?: number
+}
+
+export type AdminInviteInfo = {
+	inviteExpiration: number
+	text: string
+	jid: string
+	subject: string
+	thumbnail: Buffer
+}
+
+export type PaymentInviteInfo = {
+	type?: number
+	expiry?: number
+}
+
+export type RequestPaymentInfo = {
+	expiry: number
+	amount: number
+	currency: string
+	from: string
+	note?: string
+	sticker?: WAMediaUpload
+	background: string
+	/** add contextInfo to the message */
+	contextInfo?: proto.IContextInfo
+}
+
+export type EventsInfo = {
+	isCanceled?: boolean
+	name: string
+	description: string
+	joinLink?: string
+	startTime?: number
+	messageSecret?: Uint8Array
+}
+
+export type OrderInfo = {
+	id: number
+	thumbnail: string
+	itemCount: number
+	status: number
+	surface: number
+	title: string
+	text: string
+	seller: string
+	token: string
+	amount: number
+	currency: string
+}
+
+type Buttonable = {
+	/** add buttons to the message  */
+	buttons?: proto.Message.ButtonsMessage.IButton[]
+}
+type Templatable = {
+	/** add buttons to the message (conflicts with normal buttons)*/
+	templateButtons?: proto.IHydratedTemplateButton[]
+
+	footer?: string
+}
+type Interactiveable = {
+	/** add buttons to the message  */
+	interactiveButtons?: proto.Message.InteractiveMessage.NativeFlowMessage.NativeFlowButton[]
+	title?: string
+	subtitle?: string
+	media?: boolean
+}
+type Shopable = {
+	shop?: proto.Message.InteractiveMessage.ShopMessage.Surface
+	id?: string
+	title?: string
+	subtitle?: string
+	media?: boolean
+}
+export type CarouselCard = {
+	body: string
+	header?: {
+		title?: string
+		subtitle?: string
+		hasMediaAttachment?: boolean
+		image?: WAMediaUpload
+		video?: WAMediaUpload
+		document?: WAMediaUpload & { mimetype: string }
+	}
+	footer?: string
+	nativeFlowButtons?: proto.Message.InteractiveMessage.NativeFlowMessage.NativeFlowButton[]
+}
+
+type Cardsable = {
+	cards?: CarouselCard[]
 }
 
 export type GroupInviteInfo = {
@@ -160,6 +275,31 @@ export type GroupInviteInfo = {
 	jid: string
 	subject: string
 }
+
+type Listable = {
+	/** Sections of the List */
+	sections?: proto.Message.ListMessage.ISection[]
+
+	/** Title of a List Message only */
+	title?: string
+
+	/** Text of the button on the list (required) */
+	buttonText?: string
+
+	/** ListType of a List Message only */
+	listType?: proto.Message.ListMessage.ListType
+}
+
+export type AlbumMedia =
+	| {
+			image: WAMediaUpload
+			caption?: string
+	  }
+	| {
+			video: WAMediaUpload
+			caption?: string
+			gifPlayback?: boolean
+	  }
 
 export type WASendableProduct = Omit<proto.Message.ProductMessage.IProductSnapshot, 'productImage'> & {
 	productImage: WAMediaUpload
@@ -171,12 +311,20 @@ export type AnyRegularMessageContent = (
 			linkPreview?: WAUrlInfo | null
 	  } & Mentionable &
 			Contextable &
+			Buttonable &
+			Templatable &
+			Interactiveable &
+			Shopable &
+			Cardsable &
+			Listable &
 			Editable)
 	| AnyMediaMessageContent
 	| ({
 			poll: PollMessageOptions
 	  } & Mentionable &
 			Contextable &
+			Buttonable &
+			Templatable &
 			Editable)
 	| {
 			contacts: {
@@ -207,15 +355,55 @@ export type AnyRegularMessageContent = (
 			time?: 86400 | 604800 | 2592000
 	  }
 	| {
+			keep: WAMessageKey
+			type: number
+			/**
+			 * 24 hours, 7 days, 90 days
+			 */
+			time?: 86400 | 604800 | 7776000
+	  }
+	| {
+			paymentInvite: PaymentInviteInfo
+	  }
+	| {
+			requestPayment: RequestPaymentInfo
+	  }
+	| {
+			event: EventsInfo
+	  }
+	| {
+			order: OrderInfo
+	  }
+	| {
+			call: CallCreationInfo
+	  }
+	| {
+			inviteAdmin: AdminInviteInfo
+	  }
+	| ({
 			product: WASendableProduct
 			businessOwnerJid?: string
 			body?: string
 			footer?: string
-	  }
+	  } & Mentionable &
+			Contextable &
+			Interactiveable &
+			Shopable &
+			Cardsable &
+			WithDimensions)
 	| SharePhoneNumber
 	| RequestPhoneNumber
+	| ({
+			album: AlbumMedia[]
+			caption?: string
+	  } & Mentionable &
+			Contextable &
+			Editable)
 ) &
-	ViewOnce
+	ViewOnce & {
+		/** send this message as a group status (story posted inside a group) */
+		groupStatus?: boolean
+	}
 
 export type AnyMessageContent =
 	| AnyRegularMessageContent
@@ -249,8 +437,10 @@ export type MessageRelayOptions = MinimalRelayOptions & {
 	/** should we use the devices cache, or fetch afresh from the server; default assumed to be "true" */
 	useUserDevicesCache?: boolean
 	/** jid list of participants for status@broadcast */
-	statusJidList?: string[],
+	statusJidList?: string[]
 	isretry?: boolean
+	/** não anexa o `<biz>` padrão em mensagens de botão (para enviar sem nó) */
+	skipBizNode?: boolean
 }
 
 export type MiscMessageGenerationOptions = MinimalRelayOptions & {
@@ -277,8 +467,13 @@ export type MessageGenerationOptionsFromContent = MiscMessageGenerationOptions &
 
 export type WAMediaUploadFunction = (
 	encFilePath: string,
-	opts: { fileEncSha256B64: string; mediaType: MediaType; timeoutMs?: number }
-) => Promise<{ mediaUrl: string; directPath: string }>
+	opts: { fileEncSha256B64: string; mediaType: MediaType; timeoutMs?: number; newsletter?: boolean }
+) => Promise<{
+	mediaUrl?: string
+	directPath: string
+	thumbnailDirectPath?: string
+	thumbnailSha256?: Uint8Array
+}>
 
 export type MediaGenerationOptions = {
 	logger?: ILogger

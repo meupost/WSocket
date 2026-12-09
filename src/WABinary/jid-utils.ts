@@ -10,7 +10,7 @@ export type JidServer = 'c.us' | 'g.us' | 'broadcast' | 's.whatsapp.net' | 'call
 export type JidWithDevice = {
 	user: string
 	device?: number
-	jid?:string
+	jid?: string
 }
 
 export type FullJid = JidWithDevice & {
@@ -19,7 +19,7 @@ export type FullJid = JidWithDevice & {
 }
 
 export const jidEncode = (user: string | number | null, server: JidServer, device?: number, agent?: number) => {
-	return `${user || ''}${!!agent ? `_${agent}` : ''}${!!device ? `:${device}` : ''}@${server}`
+	return `${user || ''}${agent ? `_${agent}` : ''}${device ? `:${device}` : ''}@${server}`
 }
 
 export const jidDecode = (jid: string | undefined): FullJid | undefined => {
@@ -40,6 +40,11 @@ export const jidDecode = (jid: string | undefined): FullJid | undefined => {
 		domainType: server === 'lid' ? 1 : 0,
 		device: device ? +device : undefined
 	}
+}
+
+export const buildFullDevice = ({ user, device, jid }: { user: string; device: number; jid: string }): string => {
+	const domain = jid.includes('@') ? jid.split('@')[1] : 's.whatsapp.net'
+	return `${user}:${device}@${domain}`
 }
 
 /** is the jid a user */

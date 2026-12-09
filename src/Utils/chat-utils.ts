@@ -147,7 +147,7 @@ export const encodeSyncdPatch = async (
 	state: LTHashState,
 	getAppStateSyncKey: FetchAppStateSyncKey
 ) => {
-	const key = !!myAppStateKeyId ? await getAppStateSyncKey(myAppStateKeyId) : undefined
+	const key = myAppStateKeyId ? await getAppStateSyncKey(myAppStateKeyId) : undefined
 	if (!key) {
 		throw new Boom(`myAppStateKey ("${myAppStateKeyId}") not present`, { statusCode: 404 })
 	}
@@ -795,7 +795,7 @@ export const processSyncAction = (
 		ev.emit('chats.update', [
 			{
 				id,
-				unreadCount: isNullUpdate ? null : !!markReadAction?.read ? 0 : -1,
+				unreadCount: isNullUpdate ? null : markReadAction?.read ? 0 : -1,
 				conditional: getChatUpdateConditional(id, markReadAction?.messageRange)
 			}
 		])
@@ -854,6 +854,16 @@ export const processSyncAction = (
 	} else if (action?.deleteChatAction || type === 'deleteChat') {
 		if (!isInitialSync) {
 			ev.emit('chats.delete', [id])
+		}
+	}
+
+	///testeing from generation computer tc-token by https://github.com/vphelipe
+	else if ((action as any)?.nctSaltSyncAction) {
+		const salt = (action as any).nctSaltSyncAction.salt
+		if (salt && salt.length) {
+			ev.emit('creds.update', { nctSalt: new Uint8Array(salt) })
+		} else {
+			ev.emit('creds.update', { nctSalt: undefined })
 		}
 	} else if (action?.labelEditAction) {
 		const { name, color, deleted, predefinedId } = action.labelEditAction

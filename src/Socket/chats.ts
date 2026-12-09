@@ -22,7 +22,9 @@ import {
 	WAPrivacyMessagesValue,
 	WAPrivacyOnlineValue,
 	WAPrivacyValue,
-	WAReadReceiptsValue
+	WAReadReceiptsValue,
+	ProcessedContact,
+	CacheStore
 } from '../Types'
 import { LabelActionBody } from '../Types/Label'
 import {
@@ -43,6 +45,8 @@ import {
 	BinaryNode,
 	getBinaryNodeChild,
 	getBinaryNodeChildren,
+	isJidGroup,
+	isLidUser,
 	jidDecode,
 	jidNormalizedUser,
 	reduceBinaryNodeToDictionary,
@@ -50,6 +54,8 @@ import {
 } from '../WABinary'
 import { USyncQuery, USyncUser } from '../WAUSync'
 import { makeUSyncSocket } from './usync'
+import caches from '../Utils/cache-utils'
+import { makeMessagesSocket } from './messages-send'
 const MAX_SYNC_ATTEMPTS = 2
 
 export const makeChatsSocket = (config: SocketConfig) => {
@@ -59,9 +65,11 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		fireInitQueries,
 		appStateMacVerification,
 		shouldIgnoreJid,
-		shouldSyncHistoryMessage
+		shouldSyncHistoryMessage,
+		cacheControl
 	} = config
 	const sock = makeUSyncSocket(config)
+
 	const { ev, ws, authState, generateMessageTag, sendNode, query, onUnexpectedError } = sock
 
 	let privacySettings: { [_: string]: string } | undefined
@@ -70,13 +78,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	/** this mutex ensures that the notifications (receipts, messages etc.) are processed in order */
 	const processingMutex = makeMutex()
 
-	const placeholderResendCache =
-		config.placeholderResendCache ||
-		new NodeCache({
-			stdTTL: DEFAULT_CACHE_TTLS.MSG_RETRY, // 1 hour
-			useClones: false
-		})
-
+	const placeholderResendCache = config.placeholderResendCache || (caches.placeholderResendCache as CacheStore)
 	if (!config.placeholderResendCache) {
 		config.placeholderResendCache = placeholderResendCache
 	}
@@ -214,19 +216,84 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		return botList
 	}
 
-	const onWhatsApp = async (...jids: string[]) => {
-		const usyncQuery = new USyncQuery().withContactProtocol().withLIDProtocol()
+	const onWhatsApp = async (jids: string[] | string, force?: boolean): Promise<ProcessedContact[]> => {
+		const results: ProcessedContact[] = []
+		const missing: string[] = []
 
-		for (const jid of jids) {
-			const phone = `+${jid.replace('+', '').split('@')[0].split(':')[0]}`
-			usyncQuery.withUser(new USyncUser().withPhone(phone))
+		const jidList = Array.isArray(jids) ? jids : [jids]
+
+		const cleanJids = jidList.filter((jid): jid is string => typeof jid === 'string' && jid.length > 0)
+
+		const normalize = (jid?: string) => {
+			if (!jid || typeof jid !== 'string') return null
+			const base = jid.replace('+', '').split('@')[0]?.split(':')[0]
+			if (!base) return null
+			return `${base}@s.whatsapp.net`
 		}
 
-		const results = await sock.executeUSyncQuery(usyncQuery)
+		const normalizeNumber = (jid?: string) => {
+			if (!jid || typeof jid !== 'string') return null
 
-		if (results) {
-			return results.list.filter(a => !!a.contact).map(({ contact, id, lid }) => ({ jid: id, exists: contact, lid }))
+			return jid.replace('+', '').split('@')[0]?.split(':')[0] || null
 		}
+
+		if (cacheControl && !force) {
+			for (const jid of cleanJids) {
+				const key = normalize(jid)
+				if (!key) continue
+
+				const cached = caches.onWhatsapp.get(key) as ProcessedContact
+
+				if (cached) {
+					results.push(cached)
+				} else {
+					missing.push(jid)
+				}
+			}
+		} else {
+			missing.push(...cleanJids)
+		}
+
+		if (missing.length) {
+			const usyncQuery = new USyncQuery().withContactProtocol().withLIDProtocol()
+
+			for (const jid of missing) {
+				const number = normalizeNumber(jid)
+				if (!number) continue
+
+				const phone = `+${number}`
+				usyncQuery.withUser(new USyncUser().withPhone(phone))
+			}
+
+			const response = await sock.executeUSyncQuery(usyncQuery)
+
+			if (response) {
+				const processed: ProcessedContact[] = response.list.map(({ contact, id, lid }) => ({
+					jid: id,
+					exists: !!contact,
+					lid: typeof lid === 'string' ? lid : undefined,
+					ts: Date.now()
+				}))
+
+				for (const item of processed) {
+					const key = normalize(item.jid)
+					if (!key) continue
+
+					results.push(item)
+
+					if (item.lid) {
+						caches.lidCache.set(key, item.lid)
+					}
+
+					if (cacheControl) {
+						const ttl = item.exists ? 1800 : 300
+						caches.onWhatsapp.set(key, item, ttl)
+					}
+				}
+			}
+		}
+
+		return results
 	}
 
 	const fetchStatus = async (...jids: string[]) => {
@@ -352,24 +419,70 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		return getBinaryNodeChildren(listNode, 'item').map(n => n.attrs.jid)
 	}
 
-	const updateBlockStatus = async (jid: string, action: 'block' | 'unblock') => {
-		await query({
-			tag: 'iq',
-			attrs: {
-				xmlns: 'blocklist',
-				to: S_WHATSAPP_NET,
-				type: 'set'
-			},
-			content: [
-				{
-					tag: 'item',
-					attrs: {
-						action,
-						jid
+	const updateBlockStatus = async (jid: string, action: 'block' | 'unblock'): Promise<undefined | boolean> => {
+		let lid: string | undefined = undefined
+
+		const check = await onWhatsApp([jid])
+		if (!check[0].exists) {
+			return undefined
+		}
+
+		lid = check[0].lid
+		jid = check[0].jid
+
+		if (action === 'block') {
+			const checkBusinessProfile = await getBusinessProfile(jid)
+
+			await query({
+				tag: 'iq',
+				attrs: {
+					xmlns: 'blocklist',
+					to: S_WHATSAPP_NET,
+					type: 'set'
+				},
+				content: [
+					{
+						tag: 'item',
+						attrs: {
+							action,
+							jid: jidNormalizedUser(lid),
+							pn_jid: jidNormalizedUser(jid)
+						},
+						content: checkBusinessProfile
+							? [
+									{
+										tag: 'biz_opt_out',
+										attrs: {
+											reason: 'other',
+											entry_point: 'profile',
+											first_message: 'false'
+										}
+									}
+								]
+							: undefined
 					}
-				}
-			]
-		})
+				]
+			})
+		} else {
+			await query({
+				tag: 'iq',
+				attrs: {
+					xmlns: 'blocklist',
+					to: S_WHATSAPP_NET,
+					type: 'set'
+				},
+				content: [
+					{
+						tag: 'item',
+						attrs: {
+							action,
+							jid: jidNormalizedUser(lid || jid)
+						}
+					}
+				]
+			})
+		}
+		return true
 	}
 
 	const getBusinessProfile = async (jid: string): Promise<WABusinessProfile | void> => {
@@ -604,8 +717,21 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	 * type = "preview" for a low res picture
 	 * type = "image for the high res picture"
 	 */
-	const profilePictureUrl = async (jid: string, type: 'preview' | 'image' = 'preview', timeoutMs?: number) => {
+	const profilePictureUrl = async (
+		jid: string,
+		type: 'preview' | 'image' = 'preview',
+		timeoutMs?: number,
+		force?: boolean
+	): Promise<string | undefined> => {
 		jid = jidNormalizedUser(jid)
+
+		if (cacheControl && !force) {
+			const cached = caches.profilePicture.get(jid) as string
+			if (cached) {
+				return cached
+			}
+		}
+
 		const result = await query(
 			{
 				tag: 'iq',
@@ -617,10 +743,18 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				},
 				content: [{ tag: 'picture', attrs: { type, query: 'url' } }]
 			},
-			timeoutMs
+			timeoutMs,
+			true
 		)
+
 		const child = getBinaryNodeChild(result, 'picture')
-		return child?.attrs?.url
+		const pictureUrl = child?.attrs?.url
+
+		if (cacheControl && pictureUrl) {
+			caches.profilePicture.set(jid, pictureUrl)
+		}
+
+		return pictureUrl ?? undefined
 	}
 
 	const sendPresenceUpdate = async (type: WAPresence, toJid?: string) => {
@@ -682,8 +816,6 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					]
 				: undefined
 		})
-
-
 
 	const appPatch = async (patchCreate: WAPatchCreate) => {
 		const name = patchCreate.type
@@ -767,15 +899,15 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			tag: 'iq',
 			attrs: {
 				to: S_WHATSAPP_NET,
-				xmlns: 'w',
+				xmlns: 'abt',
 				type: 'get'
 			},
 			content: [
 				{
 					tag: 'props',
 					attrs: {
-						protocol: '2',
-						hash: authState?.creds?.lastPropHash || ''
+						protocol: '1',
+						...(authState?.creds?.lastPropHash ? { hash: authState.creds.lastPropHash } : {})
 					}
 				}
 			]
@@ -929,10 +1061,15 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	}
 
 	const upsertMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {
+		if (msg.key.remoteJid && isLidUser(msg.key.remoteJid) && msg.key.sender_pn && !msg.key.fromMe) {
+			msg.key.sender_lid = msg.key.remoteJid
+			msg.key.remoteJid = msg.key.sender_pn
+		}
 		ev.emit('messages.upsert', { messages: [msg], type })
 
-		if (!!msg.pushName) {
+		if (msg.pushName) {
 			let jid = msg.key.fromMe ? authState.creds.me!.id : msg.key.participant || msg.key.remoteJid
+			const lid = msg.key.fromMe ? authState.creds.me!.lid : msg.key.participant || msg.key.remoteJid
 			jid = jidNormalizedUser(jid!)
 
 			if (!msg.key.fromMe) {
@@ -962,15 +1099,21 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					await doAppStateSync()
 				}
 			})(),
-			processMessage(msg, {
-				shouldProcessHistoryMsg,
-				placeholderResendCache,
-				ev,
-				creds: authState.creds,
-				keyStore: authState.keys,
-				logger,
-				options: config.options
-			})
+			processMessage(
+				msg,
+				{
+					shouldProcessHistoryMsg,
+					placeholderResendCache,
+					ev,
+					creds: authState.creds,
+					keyStore: authState.keys,
+					logger,
+					options: config.options,
+					getMessage: config.getMessage
+				},
+				cacheControl,
+				authState
+			)
 		])
 
 		if (msg.message?.protocolMessage?.appStateSyncKeyShare && pendingAppStateSync) {
@@ -993,7 +1136,6 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		}
 	})
-
 
 	ws.on('CB:ib,,dirty', async (node: BinaryNode) => {
 		const { attrs } = getBinaryNodeChild(node, 'dirty')!
@@ -1082,6 +1224,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		removeChatLabel,
 		addMessageLabel,
 		removeMessageLabel,
-		star
+		star,
+		cacheControl
 	}
 }

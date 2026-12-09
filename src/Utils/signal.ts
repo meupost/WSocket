@@ -25,7 +25,6 @@ import { Curve, generateSignalPubKey } from './crypto'
 import { encodeBigEndian } from './generics'
 import { convertlidDevice } from './messages'
 
-
 export const createSignalIdentity = (wid: string, accountSignatureKey: Uint8Array): SignalIdentity => {
 	return {
 		identifier: { name: wid, deviceId: 0 },
@@ -79,7 +78,13 @@ export const xmppPreKey = (pair: KeyPair, id: number): BinaryNode => ({
 	]
 })
 
-export const parseAndInjectE2ESessions = async (node: BinaryNode, repository: SignalRepository, lid?: string | null | undefined, meid?: string, melid?:string) => {
+export const parseAndInjectE2ESessions = async (
+	node: BinaryNode,
+	repository: SignalRepository,
+	lid?: string | null,
+	meid?: string,
+	melid?: string
+) => {
 	const extractKey = (key: BinaryNode) =>
 		key
 			? {
@@ -107,7 +112,7 @@ export const parseAndInjectE2ESessions = async (node: BinaryNode, repository: Si
 				const key = getBinaryNodeChild(node, 'key')!
 				const identity = getBinaryNodeChildBuffer(node, 'identity')!
 				const jid = node.attrs.jid
-				const registrationId = getBinaryNodeChildUInt(node, 'registration', 4);
+				const registrationId = getBinaryNodeChildUInt(node, 'registration', 4)
 				const newlid = convertlidDevice(jid, lid, meid, melid)
 
 				await repository.injectE2ESession({
@@ -124,9 +129,14 @@ export const parseAndInjectE2ESessions = async (node: BinaryNode, repository: Si
 	}
 }
 
-export const extractDeviceJids = (result: USyncQueryResultList[], myJid: string, excludeZeroDevices: boolean, mylid?:string) => {
+export const extractDeviceJids = (
+	result: USyncQueryResultList[],
+	myJid: string,
+	excludeZeroDevices: boolean,
+	mylid?: string
+) => {
 	const { user: myUser, device: myDevice } = jidDecode(myJid)!
-	const { user: mylidUser, device: melidDevice } = jidDecode(mylid)!
+	const { user: mylidUser, device: melidDevice } = jidDecode(mylid) || {}
 
 	const extracted: JidWithDevice[] = []
 
@@ -142,7 +152,7 @@ export const extractDeviceJids = (result: USyncQueryResultList[], myJid: string,
 					(mylidUser !== user || melidDevice !== device) &&
 					(device === 0 || !!keyIndex) // ensure that "key-index" is specified for "non-zero" devices, produces a bad req otherwise
 				) {
-					extracted.push({ user, device, jid:userResult.id })
+					extracted.push({ user, device, jid: userResult.id })
 				}
 			}
 		}
@@ -191,4 +201,60 @@ export const getNextPreKeysNode = async (state: AuthenticationState, count: numb
 	}
 
 	return { update, node }
+}
+
+const isValidUInt = (n: number | undefined): n is number => typeof n === 'number' && Number.isInteger(n)
+
+export const extractE2ESessionFromRetryReceipt = (receipt: BinaryNode) => {
+	const keysNode = getBinaryNodeChild(receipt, 'keys')
+	if (!keysNode) {
+		return null
+	}
+
+	const typeBuf = getBinaryNodeChildBuffer(keysNode, 'type')
+	if (!typeBuf || typeBuf.length !== 1 || typeBuf[0] !== KEY_BUNDLE_TYPE[0]) {
+		return null
+	}
+
+	const identity = getBinaryNodeChildBuffer(keysNode, 'identity')
+	const skey = getBinaryNodeChild(keysNode, 'skey')
+	if (!identity || identity.length !== 32 || !skey) {
+		return null
+	}
+
+	const registrationId = getBinaryNodeChildUInt(receipt, 'registration', 4)
+	if (!isValidUInt(registrationId)) {
+		return null
+	}
+
+	const signedPubKey = getBinaryNodeChildBuffer(skey, 'value')
+	const signedSig = getBinaryNodeChildBuffer(skey, 'signature')
+	const signedKeyId = getBinaryNodeChildUInt(skey, 'id', 3)
+	if (!signedPubKey || signedPubKey.length !== 32 || !signedSig || !isValidUInt(signedKeyId)) {
+		return null
+	}
+
+	const preKeyNode = getBinaryNodeChild(keysNode, 'key')
+	if (!preKeyNode) {
+		return null
+	}
+
+	const preKeyPub = getBinaryNodeChildBuffer(preKeyNode, 'value')
+	const preKeyId = getBinaryNodeChildUInt(preKeyNode, 'id', 3)
+	if (!preKeyPub || preKeyPub.length !== 32 || !isValidUInt(preKeyId)) {
+		return null
+	}
+
+	const preKey = { keyId: preKeyId, publicKey: generateSignalPubKey(preKeyPub) }
+
+	return {
+		registrationId,
+		identityKey: generateSignalPubKey(identity),
+		signedPreKey: {
+			keyId: signedKeyId,
+			publicKey: generateSignalPubKey(signedPubKey),
+			signature: signedSig
+		},
+		preKey
+	}
 }

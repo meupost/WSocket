@@ -1,0 +1,10 @@
+{
+  "name": "hineken-example-tools",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Geracao local de QR Code para o exemplo da Hineken",
+  "dependencies": {
+    "Hineken": "file:..",
+    "qrcode": "1.5.4"
+  }
+}

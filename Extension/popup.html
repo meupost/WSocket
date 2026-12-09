@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Conector WhatsApp</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="logo">Conector</div>
+    <div id="connBadge" class="badge off">Desconectado</div>
+  </header>
+  <p class="panel-hint">Esta janela permanece aberta — clique no ícone da extensão para fechar.</p>
+
+  <section class="card">
+    <label for="serverUrl">URL do servidor</label>
+    <input id="serverUrl" type="url" placeholder="https://seu-servidor.com" spellcheck="false" />
+
+    <label for="connectionKey">Chave de conexão</label>
+    <input id="connectionKey" type="text" placeholder="Chave fornecida pelo administrador" spellcheck="false" autocomplete="off" />
+
+    <div class="row">
+      <button id="btnValidate" type="button" class="primary">Validar e salvar</button>
+      <button id="btnClear" type="button" class="ghost">Limpar</button>
+    </div>
+    <p id="formMsg" class="msg" hidden></p>
+    <div id="permRow" class="perm-row" hidden>
+      <span id="permMsg" class="perm-warn">Servidor ainda não autorizado.</span>
+      <button id="btnAuthorize" type="button" class="ghost sm">Autorizar servidor</button>
+    </div>
+  </section>
+
+  <section id="waCard" class="card" hidden>
+    <h2>WhatsApp Web</h2>
+    <p id="waStatusText" class="wa-status off">Verificando…</p>
+    <p id="captureError" class="msg err" hidden></p>
+    <button id="btnOpenWa" type="button" class="primary full">Abrir WhatsApp Web</button>
+    <button id="btnCapture" type="button" class="primary full" hidden>Enviar sessão agora</button>
+    <p id="waHint" class="hint">Abra o WhatsApp Web e faça login antes de enviar.</p>
+  </section>
+
+  <section id="statusCard" class="card" hidden>
+    <h2>Conexão</h2>
+    <dl>
+      <div><dt>ID</dt><dd id="instId">—</dd></div>
+      <div><dt>Status</dt><dd id="instStatus">—</dd></div>
+      <div><dt>Conta</dt><dd id="instUser">—</dd></div>
+    </dl>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

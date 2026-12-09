@@ -1,6 +1,7 @@
 import type { proto } from '../../WAProto'
 import type { Contact } from './Contact'
-import type { MinimalMessage } from './Message'
+import type { MinimalMessage, WAMessageKey } from './Message'
+import { ReachoutTimelockState } from './State'
 
 export type KeyPair = { public: Uint8Array; private: Uint8Array }
 export type SignedKeyPair = {
@@ -63,6 +64,8 @@ export type AuthenticationCreds = SignalCreds & {
 	pairingCode: string | undefined
 	lastPropHash: string | undefined
 	routingInfo: Buffer | undefined
+	nctSalt?: Uint8Array | undefined
+	reachoutTimeLock?: ReachoutTimelockState | undefined
 }
 
 export type SignalDataTypeMap = {
@@ -73,6 +76,7 @@ export type SignalDataTypeMap = {
 	'app-state-sync-key': proto.Message.IAppStateSyncKeyData
 	'app-state-sync-version': LTHashState
 	'contacts-tc-token': { token: Buffer; timestamp?: string; senderTimestamp?: number }
+	absentMessage: { messageKey: WAMessageKey }
 }
 
 export type SignalDataSet = { [T in keyof SignalDataTypeMap]?: { [id: string]: SignalDataTypeMap[T] | null } }
@@ -84,6 +88,7 @@ export type SignalKeyStore = {
 	set(data: SignalDataSet): Awaitable<void>
 	/** clear all the data in the store */
 	clear?(): Awaitable<void>
+	remove?<T extends keyof SignalDataTypeMap>(type: T, ids: string[]): Awaitable<void>
 }
 
 export type SignalKeyStoreWithTransaction = SignalKeyStore & {

@@ -142,7 +142,7 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 			if (buffersInProgress && BUFFERABLE_EVENT_SET.has(event)) {
 				//append(data, historyCache, event as BufferableEvent, evData, logger)
 				//return true
-				/// Vazamento de memória detectado aqui, desabilitado momentaneamente para testes.
+				//Desabilitado por consumo de memória
 			}
 
 			return ev.emit('event', { [event]: evData })

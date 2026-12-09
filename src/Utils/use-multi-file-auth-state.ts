@@ -1,5 +1,5 @@
 import { Mutex } from 'async-mutex'
-import { mkdir, readFile, stat, unlink, writeFile } from 'fs/promises'
+import { mkdir, readFile, stat, unlink, writeFile, readdir } from 'fs/promises'
 import { join } from 'path'
 import { proto } from '../../WAProto'
 import { AuthenticationCreds, AuthenticationState, SignalDataTypeMap } from '../Types'
@@ -80,6 +80,19 @@ export const useMultiFileAuthState = async (
 			})
 		} catch {}
 	}
+	const removeRelatedSenderKeys = async (sessionId: string) => {
+		try {
+			const senderKeyId = sessionId.replace('.', '--')
+
+			const files = await readdir(folder)
+
+			const targets = files.filter(file => file.startsWith('sender-key-') && file.includes(senderKeyId))
+
+			await Promise.all(targets.map(file => removeData(file)))
+		} catch (error) {
+			return null
+		}
+	}
 
 	const folderInfo = await stat(folder).catch(() => {})
 	if (folderInfo) {
@@ -126,6 +139,17 @@ export const useMultiFileAuthState = async (
 					}
 
 					await Promise.all(tasks)
+				},
+				remove: async (type, ids) => {
+					const data: { [_: string]: SignalDataTypeMap[typeof type] } = {}
+					await Promise.all(
+						ids.map(async id => {
+							const value = await removeData(`${type}-${id}.json`)
+							if (type === 'session') {
+								await removeRelatedSenderKeys(id)
+							}
+						})
+					)
 				}
 			}
 		},

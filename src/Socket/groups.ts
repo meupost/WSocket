@@ -8,6 +8,7 @@ import {
 	WAMessageStubType
 } from '../Types'
 import { generateMessageIDV2, unixTimestampSeconds } from '../Utils'
+import caches from '../Utils/cache-utils'
 import {
 	BinaryNode,
 	getBinaryNodeChild,
@@ -22,6 +23,7 @@ import { makeChatsSocket } from './chats'
 
 export const makeGroupsSocket = (config: SocketConfig) => {
 	const sock = makeChatsSocket(config)
+	const { cacheControl } = config
 	const { authState, ev, query, upsertMessage } = sock
 
 	const groupQuery = async (jid: string, type: 'get' | 'set', content: BinaryNode[]) =>
@@ -35,9 +37,19 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 			content
 		})
 
-	const groupMetadata = async (jid: string) => {
+	const groupMetadata = async (jid: string, force?: boolean) => {
+		if (cacheControl && !force) {
+			const group = caches.groupMetaCache.get(jid) as GroupMetadata
+			if (group) {
+				return group
+			}
+		}
 		const result = await groupQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }])
-		return extractGroupMetadata(result)
+		const groupReturn = extractGroupMetadata(result)
+		if (cacheControl) {
+			caches.groupMetaCache.set(jid, groupReturn)
+		}
+		return groupReturn
 	}
 
 	const groupFetchAllParticipating = async () => {
@@ -74,7 +86,6 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		}
 
 		sock.ev.emit('groups.update', Object.values(data))
-
 		return data
 	}
 
@@ -175,11 +186,12 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 			const node = getBinaryNodeChild(result, action)
 			const participantsAffected = getBinaryNodeChildren(node, 'participant')
 			return participantsAffected.map(p => {
-				return { status: p.attrs.error || '200', jid: p.attrs.jid, lid:p.attrs.lid, content: p }
+				return { status: p.attrs.error || '200', jid: p.attrs.jid, lid: p.attrs.lid, content: p }
 			})
 		},
 		groupUpdateDescription: async (jid: string, description?: string) => {
 			const metadata = await groupMetadata(jid)
+
 			const prev = metadata.descId ?? null
 
 			await groupQuery(jid, 'set', [
@@ -356,7 +368,8 @@ export const extractGroupMetadata = (result: BinaryNode) => {
 				admin: (attrs.type || null) as GroupParticipant['admin']
 			}
 		}),
-		ephemeralDuration: eph ? +eph : undefined
+		ephemeralDuration: eph ? +eph : undefined,
+		suspended: !!getBinaryNodeChild(group, 'suspended')
 	}
 	return metadata
 }

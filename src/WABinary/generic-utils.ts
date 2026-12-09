@@ -19,6 +19,15 @@ export const getAllBinaryNodeChildren = ({ content }: BinaryNode) => {
 
 	return []
 }
+/** Nó de botões/`<biz>` já presente em `additionalNodes` (o próprio nó, não um booleano). */
+export const getBinaryFilteredButtons = (nodeContent: BinaryNode[]): BinaryNode | undefined => {
+	return nodeContent.find(
+		(a: any) =>
+			['native_flow'].includes(a?.content?.[0]?.content?.[0]?.tag) ||
+			['interactive', 'buttons', 'list'].includes(a?.content?.[0]?.tag) ||
+			['hsm', 'biz'].includes(a?.tag)
+	)
+}
 
 export const getBinaryNodeChild = (node: BinaryNode | undefined, childTag: string) => {
 	if (Array.isArray(node?.content)) {
@@ -49,9 +58,9 @@ export const getBinaryNodeChildUInt = (node: BinaryNode, childTag: string, lengt
 	}
 }
 
-export const assertNodeErrorFree = (node: BinaryNode) => {
+export const assertNodeErrorFree = (node: BinaryNode, ignoreErrors?: boolean) => {
 	const errNode = getBinaryNodeChild(node, 'error')
-	if (errNode) {
+	if (errNode && !ignoreErrors) {
 		throw new Boom(errNode.attrs.text || 'Unknown error', { data: +errNode.attrs.code })
 	}
 }

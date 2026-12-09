@@ -47,6 +47,12 @@ export interface GroupMetadata {
 	isCommunityAnnounce?: boolean
 	/** number of group participants */
 	size?: number
+	/** group suspended/blocked by WhatsApp moderation */
+	suspended?: boolean
+	/** group permanently deleted */
+	deleted?: boolean
+	/** reason attr from delete notification, when present */
+	deleteReason?: string
 	// Baileys modified array
 	participants: GroupParticipant[]
 	ephemeralDuration?: number

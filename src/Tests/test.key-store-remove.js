@@ -7,7 +7,9 @@ const makeStore = withRemove => {
 	const data = { session: { a: 'A', b: 'B' } }
 	const store = {
 		data,
-		get: jest.fn(async (type, ids) => Object.fromEntries(ids.filter(id => data[type]?.[id]).map(id => [id, data[type][id]]))),
+		get: jest.fn(async (type, ids) =>
+			Object.fromEntries(ids.filter(id => data[type]?.[id]).map(id => [id, data[type][id]]))
+		),
 		set: jest.fn(async patch => {
 			for (const type in patch) {
 				for (const id in patch[type]) {
